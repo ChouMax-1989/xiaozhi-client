@@ -34,7 +34,7 @@ export default function DashboardPage() {
         </p>
         {prompt ? (
           <>
-            <p className="whitespace-pre-line rounded-md bg-muted p-3 text-sm leading-relaxed">
+            <p className="whitespace-pre-line rounded-md bg-muted p-3 text-sm leading-relaxed [overflow-wrap:anywhere]">
               {prompt}
             </p>
             <MemoryRecordingRules prompt={prompt} />
