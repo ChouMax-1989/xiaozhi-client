@@ -6,7 +6,7 @@ NAS 准备好后，从 `ChouMax-1989/xiaozhi-client` 的最新 `main` 构建。C
 
 ## 1. 准备目录与构建
 
-在 NAS 上准备 Docker、Compose v2 和 Git。选两个不同的绝对目录：源码目录和持久化数据目录；数据目录应放在重启后保留的存储上。下面的路径、端口和内网地址仅作示例，按实际情况替换。确保端口未被其他服务占用，界面只向可信网络开放。
+在 NAS 上准备 Docker、Compose v2 和 Git。源码和持久化数据分开存放。下面是新建纯 HTTP 实例的示例。已有家庭实例更新时直接看下一节，保留原数据路径及端口，避免将 HTTP 开放到整个局域网。
 
 ```bash
 export XIAOZHI_DATA_DIR=/volume1/docker/xiaozhi-client-data
@@ -27,20 +27,19 @@ docker compose -f docker/docker-compose.yml logs --tail=100
 
 这三个环境变量需要在以后执行 Compose 的终端中继续提供，尤其是更新、重启和回退时。Compose 将数据目录挂到容器 `/workspaces`，源码目录不会自动成为持久化数据目录。镜像从当前检出的源码构建，包含 Web 服务和记忆 MCP；首次构建及依赖安装可能需要一些时间。
 
-### 沿用已有的 NAS HTTPS 入口
-
 ### 家庭 NAS 的 HTTPS 入口
 
 家庭实例在同一个容器内提供 HTTPS。证书目录已有 `server.crt` 和 `server.key`，仅将这两个文件只读挂载到容器，私钥不要放进仓库或构建目录。保留原来数据目录、`XIAOZHI_BIND_ADDRESS=127.0.0.1` 和 `XIAOZHI_WEB_PORT=19999`，供 NAS 本机访问 HTTP。下列命令从仓库根目录运行。先确认内网 9999 端口空闲，证书适用于该地址。
 
 ```bash
-export XIAOZHI_TLS_ADDRESS=192.168.1.152
-export XIAOZHI_TLS_DIR=/volume1/Docker/xiaozhi-client-https
-docker compose -p xiaozhi-client -f docker/docker-compose.yml -f docker/docker-compose.https.yml config --quiet
-docker compose -p xiaozhi-client -f docker/docker-compose.yml -f docker/docker-compose.https.yml up -d --build xiaozhi-client
+# 原有 docker/.env 保持不变，新增的 docker/.env.local 单独保存以下两项
+# XIAOZHI_TLS_ADDRESS=192.168.1.152
+# XIAOZHI_TLS_DIR=/volume1/Docker/xiaozhi-client-https
+docker compose --env-file docker/.env --env-file docker/.env.local -p xiaozhi-client -f docker/docker-compose.yml -f docker/docker-compose.https.yml config --quiet
+docker compose --env-file docker/.env --env-file docker/.env.local -p xiaozhi-client -f docker/docker-compose.yml -f docker/docker-compose.https.yml up -d --build xiaozhi-client
 ```
 
-在家庭实例的 `docker/.env` 中保留上述变量，后续重建和回退都带上这两个 Compose 文件。地址为 `https://NAS内网地址:9999/memory`，浏览器需要信任相应证书。证书更新后重新创建容器。两个文件仅用于启用内置 HTTPS 的版本，回退到旧代码需恢复旧入口。
+后续重建保留两个环境文件并带上两个 Compose 文件。地址为 `https://NAS内网地址:9999/memory`，浏览器需要信任相应证书。证书更新后重新创建容器。两个 Compose 文件仅用于启用内置 HTTPS 的版本，回退到旧代码需恢复旧入口。
 
 如果其他实例已经使用宿主机反向代理，仅用主 Compose 文件，让代理继续转发到 `http://127.0.0.1:19999`，避免重复监听同一端口。
 
@@ -130,4 +129,4 @@ docker compose -f docker/docker-compose.yml up -d --build xiaozhi-client
 docker compose -f docker/docker-compose.yml ps
 ```
 
-若此前本地检出开发分支且尚无本地 `main`，用 `git switch --track origin/main` 创建跟踪分支，再继续后续命令。所有部署与真实语音验收均等 NAS 准备好后执行。
+若此前本地检出开发分支且尚无本地 `main`，用 `git switch --track origin/main` 创建跟踪分支，再继续后续命令。使用源码快照的 NAS 不含 Git 历史，需单独更新源码，保留本机环境文件和数据挂载。
