@@ -34,24 +34,168 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
-// 接入点状态接口
-interface EndpointState {
-  connected: boolean;
-  isOperating: boolean;
-  lastOperation: {
-    type: "connect" | "disconnect" | "reconnect" | null;
-    success: boolean;
-    message: string;
-    timestamp: number;
-  };
+const STATUS_REFRESH_MS = 5_000;
+
+type EndpointOperation = {
+  pending: boolean;
+  disconnect: boolean;
+};
+
+function endpointLabel(endpoint: string, index: number) {
+  const label = `接入点 ${index + 1}`;
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol === "ws:" || url.protocol === "wss:") {
+      return `${label} · ${url.protocol}//${url.host}`;
+    }
+  } catch {
+    // 旧配置中的无效地址仍可由用户移除。
+  }
+  return label;
 }
 
-const sliceEndpoint = (endpoint: string) => {
-  return `${endpoint.slice(0, 30)}...${endpoint.slice(-10)}`;
-};
+function connectionLabel(status: EndpointStatusResponse) {
+  if (status.connected === true) {
+    if (status.initialized === true) return "已连接";
+    return status.initialized === false ? "等待初始化" : "状态未知";
+  }
+  if (status.connected !== false) return "状态未知";
+  return status.isReconnecting ? "正在重连" : "未连接";
+}
+
+function EndpointRow({
+  endpoint,
+  label,
+  operation,
+  onToggle,
+  onCopy,
+  onDelete,
+}: {
+  endpoint: string;
+  label: string;
+  operation?: EndpointOperation;
+  onToggle: (endpoint: string, disconnect: boolean) => void;
+  onCopy: (endpoint: string) => void;
+  onDelete: (endpoint: string) => void;
+}) {
+  const [status, setStatus] =
+    useState<ReturnType<typeof connectionLabel>>("状态未知");
+  const isOperating = operation?.pending === true;
+
+  useEffect(() => {
+    setStatus("状态未知");
+    if (operation?.pending) return;
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const next = await apiClient.getEndpointStatus(
+          endpoint,
+          controller.signal
+        );
+        if (!controller.signal.aborted) setStatus(connectionLabel(next));
+      } catch {
+        if (!controller.signal.aborted) setStatus("状态未知");
+      }
+      if (!controller.signal.aborted)
+        timer = setTimeout(refresh, STATUS_REFRESH_MS);
+    };
+
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [endpoint, operation]);
+
+  const ready = status === "已连接";
+  const disconnect = isOperating
+    ? operation.disconnect
+    : ready || status === "等待初始化" || status === "正在重连";
+  return (
+    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between p-4 bg-muted/50 rounded-md font-mono gap-3 transition-colors hover:bg-muted">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-3 flex-1 min-w-0 w-full">
+        <span className="min-w-0 max-w-full flex-1 text-ellipsis overflow-hidden whitespace-nowrap text-sm sm:text-base">
+          {label}
+        </span>
+        {/* 连接状态显示 */}
+        <Badge
+          className={`flex items-center gap-1 transition-all duration-200 text-xs sm:text-sm ${
+            ready
+              ? "bg-green-100 text-green-800 border-green-200 hover:text-green-800 hover:border-green-200 hover:bg-green-100"
+              : "bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-600 hover:border-gray-200"
+          }`}
+        >
+          {isOperating || status === "等待初始化" || status === "正在重连" ? (
+            <Loader2Icon className="size-3 animate-spin" />
+          ) : ready ? (
+            <WifiIcon className="size-3" />
+          ) : (
+            <WifiOffIcon className="size-3" />
+          )}
+          {isOperating ? "操作中" : status}
+        </Badge>
+      </div>
+      <div className="flex items-center gap-1 sm:gap-2 flex-wrap justify-end">
+        <Button
+          variant="outline"
+          size="icon"
+          onClick={() => onCopy(endpoint)}
+          title="复制完整地址"
+          className="transition-all duration-200 hover:scale-105"
+        >
+          <CopyIcon className="size-4" />
+        </Button>
+        {/* 连接/断开按钮 */}
+        {disconnect ? (
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={() => onToggle(endpoint, true)}
+            title="断开连接"
+            disabled={isOperating || status === "状态未知"}
+            className="text-red-600 hover:text-red-700 hover:bg-red-50 transition-all duration-200 hover:scale-105 disabled:scale-100 disabled:opacity-50"
+          >
+            {isOperating ? (
+              <Loader2Icon className="size-4 animate-spin" />
+            ) : (
+              <WifiOffIcon className="size-4" />
+            )}
+          </Button>
+        ) : (
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={() => onToggle(endpoint, false)}
+            title="连接"
+            disabled={isOperating || status === "状态未知"}
+            className="text-green-600 hover:text-green-700 hover:bg-green-50 transition-all duration-200 hover:scale-105 disabled:scale-100 disabled:opacity-50"
+          >
+            {isOperating ? (
+              <Loader2Icon className="size-4 animate-spin" />
+            ) : (
+              <WifiIcon className="size-4" />
+            )}
+          </Button>
+        )}
+        <Button
+          variant="outline"
+          size="icon"
+          onClick={() => onDelete(endpoint)}
+          title="删除此接入点"
+          disabled={isOperating}
+          className="transition-all duration-200 hover:scale-105 hover:text-red-600"
+        >
+          <TrashIcon className="size-4 text-red-500" />
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 // 验证接入点格式
 const validateEndpoint = (endpoint: string): string | null => {
@@ -84,146 +228,37 @@ export function McpEndpointSettingButton() {
   const [isAdding, setIsAdding] = useState(false);
   const [validationError, setValidationError] = useState("");
 
-  // 接入点状态管理
-  const [endpointStates, setEndpointStates] = useState<
-    Record<string, EndpointState>
+  const [operations, setOperations] = useState<
+    Record<string, EndpointOperation>
   >({});
-
   const config = useConfig();
   const mcpEndpoint = useMcpEndpoint();
   const { refreshConfig } = useConfigActions();
+  const mcpEndpoints = Array.isArray(mcpEndpoint)
+    ? mcpEndpoint.filter(Boolean)
+    : mcpEndpoint
+      ? [mcpEndpoint]
+      : [];
 
-  // 获取接入点状态
-  const fetchEndpointStatus = useCallback(
-    async (endpoint: string): Promise<EndpointStatusResponse> => {
-      try {
-        return await apiClient.getEndpointStatus(endpoint);
-      } catch (error) {
-        console.error(`获取接入点状态失败: ${endpoint}`, error);
-        // 返回默认状态
-        return {
-          endpoint,
-          connected: false,
-          initialized: false,
-          isReconnecting: false,
-          reconnectAttempts: 0,
-          reconnectDelay: 0,
-        };
-      }
-    },
-    []
-  );
-
-  // 更新接入点状态
-  const updateEndpointState = useCallback(
-    (endpoint: string, updates: Partial<EndpointState>) => {
-      setEndpointStates((prev) => ({
+  const handleToggle = async (endpoint: string, disconnect: boolean) => {
+    const setPending = (pending: boolean) =>
+      setOperations((prev) => ({
         ...prev,
-        [endpoint]: {
-          ...prev[endpoint],
-          ...updates,
-        },
+        [endpoint]: { pending, disconnect },
       }));
-    },
-    []
-  );
-
-  // 初始化接入点状态
-  const initializeEndpointStates = useCallback(
-    async (endpoints: string[]) => {
-      const states: Record<string, EndpointState> = {};
-
-      for (const endpoint of endpoints) {
-        try {
-          const status = await fetchEndpointStatus(endpoint);
-          states[endpoint] = {
-            connected: status.connected,
-            isOperating: false,
-            lastOperation: {
-              type: null,
-              success: false,
-              message: "",
-              timestamp: 0,
-            },
-          };
-        } catch (error) {
-          states[endpoint] = {
-            connected: false,
-            isOperating: false,
-            lastOperation: {
-              type: null,
-              success: false,
-              message: "",
-              timestamp: 0,
-            },
-          };
-        }
+    setPending(true);
+    try {
+      if (disconnect) {
+        await apiClient.disconnectEndpoint(endpoint);
+        toast.success("接入点断开成功");
+      } else {
+        await apiClient.connectEndpoint(endpoint);
+        toast.success("已发送连接请求");
       }
-
-      setEndpointStates(states);
-    },
-    [fetchEndpointStatus]
-  );
-
-  // 连接接入点
-  const handleConnect = async (endpoint: string) => {
-    updateEndpointState(endpoint, { isOperating: true });
-
-    try {
-      await apiClient.connectEndpoint(endpoint);
-      updateEndpointState(endpoint, {
-        connected: true,
-        isOperating: false,
-        lastOperation: {
-          type: "connect",
-          success: true,
-          message: "连接成功",
-          timestamp: Date.now(),
-        },
-      });
-      toast.success("接入点连接成功");
-    } catch (error) {
-      updateEndpointState(endpoint, {
-        isOperating: false,
-        lastOperation: {
-          type: "connect",
-          success: false,
-          message: error instanceof Error ? error.message : "连接失败",
-          timestamp: Date.now(),
-        },
-      });
-      toast.error(error instanceof Error ? error.message : "接入点连接失败");
-    }
-  };
-
-  // 断开接入点
-  const handleDisconnect = async (endpoint: string) => {
-    updateEndpointState(endpoint, { isOperating: true });
-
-    try {
-      await apiClient.disconnectEndpoint(endpoint);
-      updateEndpointState(endpoint, {
-        connected: false,
-        isOperating: false,
-        lastOperation: {
-          type: "disconnect",
-          success: true,
-          message: "断开成功",
-          timestamp: Date.now(),
-        },
-      });
-      toast.success("接入点断开成功");
-    } catch (error) {
-      updateEndpointState(endpoint, {
-        isOperating: false,
-        lastOperation: {
-          type: "disconnect",
-          success: false,
-          message: error instanceof Error ? error.message : "断开失败",
-          timestamp: Date.now(),
-        },
-      });
-      toast.error(error instanceof Error ? error.message : "接入点断开失败");
+    } catch {
+      toast.error(disconnect ? "断开失败" : "连接失败");
+    } finally {
+      setPending(false);
     }
   };
 
@@ -249,8 +284,7 @@ export function McpEndpointSettingButton() {
           throw new Error("复制命令执行失败");
         }
       }
-    } catch (error) {
-      console.error("复制失败:", error);
+    } catch {
       toast.error("复制失败，请手动复制");
     }
   };
@@ -265,19 +299,17 @@ export function McpEndpointSettingButton() {
       // 刷新配置数据以更新 mcpEndpoints 列表
       await refreshConfig();
 
-      // 从本地状态中移除该接入点
-      setEndpointStates((prev) => {
-        const newStates = { ...prev };
-        delete newStates[endpointToDelete];
-        return newStates;
+      setOperations((prev) => {
+        const next = { ...prev };
+        delete next[endpointToDelete];
+        return next;
       });
 
       toast.success("接入点已删除");
       setDeleteConfirmOpen(false);
       setEndpointToDelete("");
-    } catch (error) {
-      console.error("删除接入点失败:", error);
-      toast.error(error instanceof Error ? error.message : "删除接入点失败");
+    } catch {
+      toast.error("删除失败");
     } finally {
       setIsDeleting(false);
     }
@@ -308,33 +340,17 @@ export function McpEndpointSettingButton() {
     setIsAdding(true);
     try {
       // 调用后端 API 添加接入点
-      const endpointStatus = await apiClient.addEndpoint(newEndpoint);
+      await apiClient.addEndpoint(newEndpoint);
 
       // 刷新配置数据以更新 mcpEndpoints 列表
       await refreshConfig();
-
-      // 初始化新接入点的状态
-      setEndpointStates((prev) => ({
-        ...prev,
-        [newEndpoint]: {
-          connected: endpointStatus.connected,
-          isOperating: false,
-          lastOperation: {
-            type: null,
-            success: false,
-            message: "",
-            timestamp: 0,
-          },
-        },
-      }));
 
       toast.success("接入点添加成功");
       setAddDialogOpen(false);
       setNewEndpoint("");
       setValidationError("");
-    } catch (error) {
-      console.error("添加接入点失败:", error);
-      toast.error(error instanceof Error ? error.message : "添加接入点失败");
+    } catch {
+      toast.error("添加失败");
     } finally {
       setIsAdding(false);
     }
@@ -361,22 +377,6 @@ export function McpEndpointSettingButton() {
     setDeleteConfirmOpen(true);
   };
 
-  const mcpEndpoints = useMemo(() => {
-    let list: string[] = [];
-    if (Array.isArray(mcpEndpoint)) list = mcpEndpoint;
-    if (typeof mcpEndpoint === "string" && mcpEndpoint.length) {
-      list.push(mcpEndpoint);
-    }
-    return list;
-  }, [mcpEndpoint]);
-
-  // 当对话框打开时，初始化接入点状态
-  useEffect(() => {
-    if (open && mcpEndpoints.length > 0) {
-      initializeEndpointStates(mcpEndpoints);
-    }
-  }, [open, mcpEndpoints, initializeEndpointStates]);
-
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -389,97 +389,22 @@ export function McpEndpointSettingButton() {
         <DialogHeader className="mb-4">
           <DialogTitle>配置小智服务端接入点</DialogTitle>
           <DialogDescription>
-            点击保存后，需要重启服务才会生效。
+            连接并完成 MCP 初始化后，接入点显示为已连接。
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2">
-          {mcpEndpoints.map((item) => {
-            const endpointState = endpointStates[item];
-            const isConnected = endpointState?.connected || false;
-            const isOperating = endpointState?.isOperating || false;
-
-            return (
-              <div
-                key={item}
-                className="flex flex-col sm:flex-row items-start sm:items-center justify-between p-4 bg-muted/50 rounded-md font-mono gap-3 transition-colors hover:bg-muted"
-              >
-                <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-3 flex-1 min-w-0 w-full">
-                  <span className="min-w-0 max-w-full flex-1 text-ellipsis overflow-hidden whitespace-nowrap text-sm sm:text-base">
-                    {sliceEndpoint(item)}
-                  </span>
-                  {/* 连接状态显示 */}
-                  <Badge
-                    className={`flex items-center gap-1 transition-all duration-200 text-xs sm:text-sm ${
-                      isConnected
-                        ? "bg-green-100 text-green-800 border-green-200 hover:text-green-800 hover:border-green-200 hover:bg-green-100"
-                        : "bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-600 hover:border-gray-200"
-                    }`}
-                  >
-                    {isOperating ? (
-                      <Loader2Icon className="size-3 animate-spin" />
-                    ) : isConnected ? (
-                      <WifiIcon className="size-3" />
-                    ) : (
-                      <WifiOffIcon className="size-3" />
-                    )}
-                    {isOperating ? "操作中" : isConnected ? "已连接" : "未连接"}
-                  </Badge>
-                </div>
-                <div className="flex items-center gap-1 sm:gap-2 flex-wrap justify-end">
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    onClick={() => handleCopy(item)}
-                    title="复制完整地址"
-                    className="transition-all duration-200 hover:scale-105"
-                  >
-                    <CopyIcon className="size-4" />
-                  </Button>
-                  {/* 连接/断开按钮 */}
-                  {isConnected ? (
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      onClick={() => handleDisconnect(item)}
-                      title="断开连接"
-                      disabled={isOperating}
-                      className="text-red-600 hover:text-red-700 hover:bg-red-50 transition-all duration-200 hover:scale-105 disabled:scale-100 disabled:opacity-50"
-                    >
-                      {isOperating ? (
-                        <Loader2Icon className="size-4 animate-spin" />
-                      ) : (
-                        <WifiOffIcon className="size-4" />
-                      )}
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      onClick={() => handleConnect(item)}
-                      title="连接"
-                      disabled={isOperating}
-                      className="text-green-600 hover:text-green-700 hover:bg-green-50 transition-all duration-200 hover:scale-105 disabled:scale-100 disabled:opacity-50"
-                    >
-                      {isOperating ? (
-                        <Loader2Icon className="size-4 animate-spin" />
-                      ) : (
-                        <WifiIcon className="size-4" />
-                      )}
-                    </Button>
-                  )}
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    onClick={() => openDeleteConfirm(item)}
-                    title="删除此接入点"
-                    className="transition-all duration-200 hover:scale-105 hover:text-red-600"
-                  >
-                    <TrashIcon className="size-4 text-red-500" />
-                  </Button>
-                </div>
-              </div>
-            );
-          })}
+          {open &&
+            mcpEndpoints.map((endpoint, index) => (
+              <EndpointRow
+                key={endpoint}
+                endpoint={endpoint}
+                label={endpointLabel(endpoint, index)}
+                operation={operations[endpoint]}
+                onToggle={handleToggle}
+                onCopy={handleCopy}
+                onDelete={openDeleteConfirm}
+              />
+            ))}
           {mcpEndpoints.length === 0 && (
             <div className="flex flex-col items-center flex-1 text-sm text-muted-foreground text-center justify-center gap-2">
               <BadgeInfoIcon />
@@ -513,8 +438,12 @@ export function McpEndpointSettingButton() {
           <AlertDialogHeader>
             <AlertDialogTitle>确认删除接入点</AlertDialogTitle>
             <AlertDialogDescription>
-              确定要删除接入点 "{sliceEndpoint(endpointToDelete)}"
-              吗？此操作无法撤销。
+              确定要删除接入点 "
+              {endpointLabel(
+                endpointToDelete,
+                mcpEndpoints.indexOf(endpointToDelete)
+              )}
+              " 吗？此操作无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -540,6 +469,8 @@ export function McpEndpointSettingButton() {
           <div className="grid gap-4 py-4">
             <div className="space-y-2">
               <Input
+                type="password"
+                autoComplete="off"
                 placeholder="请输入接入点地址，例如：wss://api.xiaozhi.me/mcp/?token=... 或 ws(s)://<hostname>:<port>"
                 value={newEndpoint}
                 onChange={(e) => handleInputChange(e.target.value)}

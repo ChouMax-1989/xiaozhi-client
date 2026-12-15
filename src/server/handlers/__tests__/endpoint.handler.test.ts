@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionStatus } from "../../../endpoint/index.js";
+import { logger } from "../../Logger.js";
 import { EndpointHandler } from "../endpoint.handler.js";
 
 // 模拟依赖
@@ -281,7 +282,46 @@ describe("EndpointHandler", () => {
     });
   });
 
+  it("接入点操作日志不含令牌或错误原文，操作仍使用完整地址", async () => {
+    const endpoint = "wss://user:secret@example.com/mcp/?token=secret#secret";
+    mockContext.req.json.mockResolvedValue({ endpoint });
+    mockConnectionManager.getEndpoint.mockReturnValue(
+      createMockEndpointInstance(true)
+    );
+    mockConnectionManager.getConnectionStatus.mockReturnValue([
+      { endpoint, connected: true },
+    ]);
+    await handler.connectEndpoint(mockContext);
+    await handler.disconnectEndpoint(mockContext);
+    mockConnectionManager.getEndpoint.mockReturnValueOnce(undefined);
+    mockConnectionManager.connect.mockRejectedValueOnce(new Error(endpoint));
+    await handler.addEndpoint(mockContext);
+    await handler.removeEndpoint(mockContext);
+    mockConnectionManager.connect.mockRejectedValueOnce(new Error(endpoint));
+    await handler.connectEndpoint(mockContext);
+    expect(mockConnectionManager.connect).toHaveBeenCalledWith(endpoint);
+    const logs = [logger.info, logger.debug, logger.warn, logger.error].flatMap(
+      (log) => vi.mocked(log).mock.calls.flat()
+    );
+    expect(logs.join(" ")).toContain("wss://example.com");
+    expect(logs.join(" ")).not.toMatch(/secret|token/);
+  });
+
   describe("connectEndpoint", () => {
+    it("连接被取消时不广播成功事件", async () => {
+      mockContext.req.json.mockResolvedValue({
+        endpoint: mockEndpointStatus.endpoint,
+      });
+      mockConnectionManager.getEndpoint.mockReturnValue(
+        createMockEndpointInstance(false)
+      );
+      mockConnectionManager.getConnectionStatus.mockReturnValue([
+        mockEndpointStatus,
+      ]);
+      const response = await handler.connectEndpoint(mockContext);
+      expect(response.status).toBe(500);
+      expect(mockEmitEvent).not.toHaveBeenCalled();
+    });
     it("应该成功连接已存在的接入点", async () => {
       // Arrange
       const endpoint = "ws://localhost:3000";
@@ -608,7 +648,7 @@ describe("EndpointHandler", () => {
       expect(responseData.data).toEqual({
         endpoint,
         connected: false,
-        initialized: true,
+        initialized: false,
       });
     });
 

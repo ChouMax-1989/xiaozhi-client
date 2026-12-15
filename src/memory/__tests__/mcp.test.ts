@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -565,6 +566,144 @@ describe("本地记忆 MCP 真实协议集成", () => {
     ).toHaveLength(0);
   });
 
+  it("具体话题可以从不同角色的归档原文找到逐字片段并按当前版本核对", async () => {
+    const query = "A.[茶]";
+    const original = archive("更新的消息", "先前版本");
+    const content = `${"🍵".repeat(180)}原文a.[茶] 与空白\n${"结尾".repeat(150)}`;
+    store.upsertMessages([original]);
+    store.upsertMessages([
+      { ...original, content },
+      archive("工具回执", "工具结果 A.[茶]", { role: "tool" }),
+      archive("回忆系统消息", "系统转述 A.[茶]", { role: "system" }),
+    ]);
+    await call("memory_record_turn", {
+      requestId: "recall-draft-01",
+      conversationId: "另一个会话",
+      role: "assistant",
+      content: "助手草稿 A.[茶]",
+      assistantStage: "draft",
+    });
+    const args = { query, includeCandidates: true };
+    expect(decoded(await callRaw("memory_search", args))).toMatchObject({
+      segmented: true,
+    });
+    const { sourceClues, memories } = decoded<{
+      memories: unknown[];
+      sourceClues: {
+        messageId: string;
+        revision: number;
+        role: string;
+        excerpt: string;
+        excerptOffset: number;
+      }[];
+    }>(await call("memory_search", args));
+    expect(memories).toEqual([]);
+    expect(sourceClues.map(({ role }) => role)).toEqual(["user", "assistant"]);
+    const user = sourceClues[0];
+    expect(user).toMatchObject({
+      revision: 2,
+      origin: "archive",
+      truncated: true,
+    });
+    expect(user.excerpt).toContain("原文a.[茶] 与空白\n");
+    expect(
+      content.slice(
+        user.excerptOffset,
+        user.excerptOffset + user.excerpt.length
+      )
+    ).toBe(user.excerpt);
+    expect(user.excerpt.length).toBeLessThanOrEqual(256);
+    expect(sourceClues).toContainEqual(
+      expect.objectContaining({
+        role: "assistant",
+        origin: "model_reported",
+        assistantStage: "draft",
+        createdAt: null,
+      })
+    );
+    expect(store.listMessages({ query }).items.map(({ role }) => role)).toEqual(
+      expect.arrayContaining(["tool", "system"])
+    );
+    const read = (revision: number, offset = 0) =>
+      call("memory_read_source", {
+        messageId: user.messageId,
+        revision,
+        offset,
+        length: 256,
+        compact: true,
+      });
+    const fragment = decoded<SourceView>(await read(2, user.excerptOffset));
+    expect(user.excerpt.startsWith(fragment.content)).toBe(true);
+    let offset: number | null = 0;
+    let reconstructed = "";
+    do {
+      const part: SourceView = decoded(await read(user.revision, offset));
+      expect(part).toMatchObject({ role: "user", revision: 2 });
+      reconstructed += part.content;
+      offset = part.nextOffset;
+      if (offset !== null) expect(offset).toBe(reconstructed.length);
+    } while (offset !== null);
+    expect(reconstructed).toBe(content);
+    expect((await read(1)).isError).toBe(true);
+    store.upsertMessages([
+      archive("额外一条", "A.[茶]"),
+      archive("又一条", "A.[茶]"),
+    ]);
+    const capped = decoded<{ sourceClues: unknown[]; hasMore: boolean }>(
+      await call("memory_search", args)
+    );
+    expect(capped.sourceClues).toHaveLength(3);
+    expect(capped.hasMore).toBe(true);
+    expect(
+      decoded(await call("memory_search", { ...args, limit: 1 }))
+    ).toMatchObject({
+      sourceClues: [{ role: "user" }],
+    });
+    expect(
+      decoded(await call("memory_search", { query: "先前版本" }))
+    ).not.toHaveProperty("sourceClues");
+  });
+
+  it("空关键词、指定分类和有效正式命中时跳过原文查询，候选仍可与原文线索并列", async () => {
+    const query = "咖啡";
+    const item = archive("饮品", "我喝咖啡不加糖。");
+    store.upsertMessages([item]);
+    const { sourceId } = store.readSources().messages[0];
+    const search = vi.spyOn(store, "listMessages");
+    for (const args of [
+      {},
+      { query: "  " },
+      { query, category: "situational" },
+    ]) {
+      expect(decoded(await call("memory_search", args))).not.toHaveProperty(
+        "sourceClues"
+      );
+    }
+    expect(search).not.toHaveBeenCalled();
+    await call(
+      "memory_submit",
+      proposal(sourceId, item.content, { assertion: "plan" })
+    );
+    expect(
+      decoded(await call("memory_search", { query, includeCandidates: true }))
+    ).toMatchObject({
+      memories: [{ status: "candidate" }],
+      sourceClues: [{ messageId: sourceId, role: "user" }],
+    });
+    await call(
+      "memory_submit",
+      proposal(sourceId, item.content, {
+        requestId: "有效正式记忆-0002",
+        facet: "饮品习惯",
+      })
+    );
+    search.mockClear();
+    expect(decoded(await call("memory_search", { query }))).not.toHaveProperty(
+      "sourceClues"
+    );
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("显式检索可复核未验证暂存并共享返回预算，但仍不能把暂存当来源", async () => {
     const candidateText = "用户可能喜欢茶";
     await call("memory_capture_candidate", {
@@ -859,7 +998,7 @@ describe("本地记忆 MCP 真实协议集成", () => {
 
   it("按绑定身份记录模型自报并拒绝篡改和无效参数", async () => {
     expect(MEMORY_SERVER_INSTRUCTIONS).toContain(
-      "memory_search(includeCandidates:true)"
+      'memory_search({query:"主题词",includeCandidates:true})'
     );
     expect(MEMORY_SERVER_INSTRUCTIONS).toContain("候选只作线索");
     expect(MEMORY_EXTRACTION_RULES).toContain("接收时间不等于发言时间");
@@ -1103,6 +1242,262 @@ describe("本地记忆 MCP 真实协议集成", () => {
     ).toBe(content);
   });
 
+  it("旧版回执仍可幂等重试，新会话可独立使用相同请求编号", async () => {
+    const args = {
+      requestId: "message-0001",
+      conversationId: "会话一",
+      role: "user",
+      content: "第一段",
+    };
+    const record = (changes: Partial<typeof args> = {}) =>
+      call("memory_record_turn", { ...args, ...changes });
+    const first = decoded<{ sourceId: string }>(await record());
+    const db = new DatabaseSync(options.databasePath);
+    try {
+      db.prepare("UPDATE requests SET id = ?").run(
+        `record_turn:${args.requestId}`
+      );
+    } finally {
+      db.close();
+    }
+    const second = { conversationId: "会话二", content: "第二段" };
+    const saved = decoded<{ sourceId: string }>(await record(second));
+    expect(saved).toMatchObject({ duplicate: false });
+    expect(saved.sourceId).not.toBe(first.sourceId);
+    for (const [changes, receipt] of [
+      [args, first],
+      [second, saved],
+    ] as const) {
+      expect(decoded(await record(changes))).toMatchObject({
+        ...receipt,
+        duplicate: true,
+      });
+      expect(
+        decoded(await record({ ...changes, content: "改过的内容" }))
+      ).toMatchObject({
+        code: "REQUEST_ID_CONFLICT",
+        error: expect.stringContaining("requestId"),
+      });
+    }
+    expect(store.listMessages().total).toBe(2);
+  });
+
+  it("模型自报的多词原文可回查，只有明确要求时才附带候选记忆", async () => {
+    const content = "我长期喜欢喝咖啡，通常不加糖。";
+    const { sourceId } = decoded<{ sourceId: string }>(
+      await call("memory_record_turn", {
+        requestId: "message-0001",
+        conversationId: "会话一",
+        role: "user",
+        content,
+      })
+    );
+    expect(
+      decoded(await call("memory_submit", proposal(sourceId, content)))
+    ).toMatchObject({ outcome: "candidate" });
+    const query = "咖啡 不加糖";
+    expect(decoded(await call("memory_search", { query }))).toMatchObject({
+      memories: [],
+      sourceClues: [
+        { messageId: sourceId, origin: "model_reported", excerpt: content },
+      ],
+    });
+    expect(
+      decoded(await call("memory_search", { query, includeCandidates: true }))
+    ).toMatchObject({
+      memories: [{ status: "candidate" }],
+      sourceClues: [{ messageId: sourceId }],
+    });
+  });
+
+  it("多词原文查找忽略全角及大小写，按用户优先的顺序翻页并保留原文偏移", async () => {
+    const content = `${"ﬃ".repeat(300)}我长期喜欢喝咖啡，通常不加糖，牌子是ＡＢＣ。`;
+    store.upsertMessages([
+      archive("不完整", "我的咖啡不加糖"),
+      archive("甲", content),
+      archive("乙", content, { role: "assistant" }),
+      archive("丙", content, { role: "tool" }),
+    ]);
+    const args = { query: "abc 咖啡 不加糖", limit: 1 };
+    const first = decoded<{
+      nextSourcePage: number;
+      sourceClues: { excerpt: string; excerptOffset: number }[];
+    }>(await call("memory_search", args));
+    expect(first).toMatchObject({
+      sourceClues: [{ role: "user" }],
+      nextSourcePage: 2,
+      hasMore: true,
+    });
+    const clue = first.sourceClues[0];
+    expect(clue.excerpt).toContain("ＡＢＣ");
+    expect(content.slice(clue.excerptOffset)).toBe(clue.excerpt);
+    expect(
+      decoded(
+        await call("memory_search", {
+          ...args,
+          sourcePage: first.nextSourcePage,
+        })
+      )
+    ).toMatchObject({
+      sourceClues: [{ role: "assistant" }],
+      nextSourcePage: null,
+      hasMore: false,
+    });
+  });
+
+  it("新核对的模型自报优先出现在最近五条，仍保留未知发言时间", async () => {
+    const content = "我喝咖啡不加糖。";
+    store.upsertMessages(
+      Array.from({ length: 5 }, (_, index) => archive(`历史-${index}`, content))
+    );
+    for (const [index, source] of store
+      .readSources({ limit: 5 })
+      .messages.entries()) {
+      store.submit(
+        proposal(source.sourceId, content, {
+          facet: `历史偏好-${index}`,
+          requestId: `history-${index}`,
+        })
+      );
+    }
+    const source = store.recordTurn({
+      requestId: "recent-0001",
+      conversationId: "近期",
+      role: "user",
+      content,
+    });
+    const { memory } = store.submit(proposal(source.sourceId, content));
+    store.confirmCandidate(memory.id, memory.revision, "小明");
+    const { memories } = decoded<{ memories: unknown[] }>(
+      await call("memory_search")
+    );
+    expect(memories).toHaveLength(5);
+    expect(memories[0]).toMatchObject({
+      id: memory.id,
+      observedAt: null,
+      confirmedAt: expect.any(String),
+    });
+  });
+
+  it("较新的候选和未验证暂存均不能挤掉唯一的有效正式记忆", async () => {
+    const content = "我喜欢喝咖啡不加糖";
+    store.upsertMessages([
+      archive("早期", content),
+      archive("晚期", content, { createdAt: "2026-02-01T00:00:00.000Z" }),
+    ]);
+    const [first, second] = store.readSources().messages;
+    const saved = store.submit(proposal(first.sourceId, content));
+    store.submit(
+      proposal(second.sourceId, content, {
+        requestId: "later-0001",
+        facet: "咖啡计划",
+        assertion: "plan",
+      })
+    );
+    store.captureCandidate("咖啡", "未核实");
+    expect(
+      decoded(
+        await call("memory_search", {
+          query: "咖啡",
+          limit: 1,
+          includeCandidates: true,
+        })
+      )
+    ).toMatchObject({
+      memories: [{ id: saved.memory.id, status: "active" }],
+      provisionalCaptures: [],
+      hasMore: true,
+    });
+    expect(
+      store.searchMemories({ includeCandidates: true, limit: 1 })[0].id
+    ).toBe(saved.memory.id);
+  });
+
+  it("不同查询可交错续读，错误偏移不清空游标，同连接改版后拒绝续读", async () => {
+    const item = archive("分段", "长句".repeat(500));
+    store.upsertMessages([item]);
+    const messageId = store.readSources().messages[0].sourceId;
+    type Part = { cursor: string; nextOffset: number; sha256: string };
+    const first = decoded<Part>(
+      await callRaw("memory_read_source", { messageId })
+    );
+    const second = decoded<Part>(await callRaw("memory_read_sources"));
+    await call("memory_status");
+    const resume = (part: Part, offset = part.nextOffset) =>
+      callRaw("memory_read_result", { cursor: part.cursor, offset });
+    expect(decoded(await resume(first, first.nextOffset + 1))).toMatchObject({
+      code: "INVALID_OFFSET",
+    });
+    for (const part of [first, second, first]) {
+      expect(decoded(await resume(part))).toMatchObject({
+        cursor: part.cursor,
+        offset: part.nextOffset,
+        sha256: part.sha256,
+      });
+    }
+    store.upsertMessages([{ ...item, content: "新的内容" }]);
+    expect(decoded(await resume(first))).toMatchObject({
+      code: "CURSOR_EXPIRED",
+    });
+    expect(decoded(await resume(second))).toMatchObject({
+      code: "CURSOR_EXPIRED",
+    });
+  });
+
+  it("多份结果达到总字节上限时优先淘汰最久未读取的游标", async () => {
+    // 每页约 360 KB，24 页超过 8 MiB，尚未达到 32 个游标的数量上限。
+    vi.spyOn(store, "listSummaries").mockReturnValue(
+      Array.from({ length: 10 }, (_, index) => ({
+        id: String(index),
+        scope: "会话",
+        requestId: `summary-${index}`,
+        title: "合成概要",
+        text: "\0".repeat(6000),
+        memories: [{ id: "测试", revision: 1 }],
+        status: "active" as const,
+        createdAt: "2026-01-01T08:00:00.000Z",
+      }))
+    );
+    const next = async () => {
+      const part = decoded<{ cursor: string; nextOffset: number }>(
+        await callRaw("memory_read_summaries", { limit: 10 })
+      );
+      return { cursor: part.cursor, offset: part.nextOffset };
+    };
+    const first = await next();
+    const second = await next();
+    for (let i = 2; i < 23; i++) await next();
+    expect((await callRaw("memory_read_result", first)).isError).not.toBe(true);
+    await next();
+    expect(decoded(await callRaw("memory_read_result", second))).toMatchObject({
+      code: "CURSOR_EXPIRED",
+    });
+    expect((await callRaw("memory_read_result", first)).isError).not.toBe(true);
+  });
+
+  it("读取与生成快照之间发生外部改版时不发送旧正文", async () => {
+    const original = archive("读取中改版", "旧正文".repeat(500));
+    store.upsertMessages([original]);
+    const messageId = store.readSources().messages[0].sourceId;
+    const other = new MemoryStore(options.databasePath, options);
+    try {
+      const read = store.getSource.bind(store);
+      vi.spyOn(store, "getSource").mockImplementationOnce((id) => {
+        const old = read(id);
+        other.upsertMessages([{ ...original, content: "改版后" }]);
+        return old;
+      });
+      const stale = await callRaw("memory_read_source", { messageId });
+      expect(decoded(stale)).toMatchObject({ code: "CURSOR_EXPIRED" });
+      expect(responseText(stale)).not.toContain("旧正文");
+      expect(
+        decoded(await call("memory_read_source", { messageId }))
+      ).toMatchObject({ content: "改版后" });
+    } finally {
+      other.close();
+    }
+  });
+
   it("续读验证游标位置、过期和跨进程删除，不能泄露旧快照", async () => {
     const original = archive("分段证据", "证据原文");
     store.upsertMessages([original]);
@@ -1168,5 +1563,27 @@ describe("本地记忆 MCP 真实协议集成", () => {
     expect(invalid.isError).toBe(true);
     expect(Buffer.byteLength(JSON.stringify(invalid))).toBeLessThanOrEqual(768);
     expect(responseText(invalid)).not.toContain("私密");
+    expect(decoded(invalid)).toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      error: expect.stringContaining("requestId"),
+    });
+    const short = await call("memory_record_turn", {
+      requestId: "短编号",
+      conversationId: "测试",
+      role: "user",
+      content: "私密",
+      私密字段: true,
+    });
+    expect(decoded(short)).toEqual(decoded(invalid));
+    expect(responseText(short)).not.toContain("私密");
+    const invalidCursor = await call("memory_read_result", {
+      cursor: "私密",
+      offset: 0,
+    });
+    expect(decoded(invalidCursor)).toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      error: expect.stringContaining("nextOffset"),
+    });
+    expect(responseText(invalidCursor)).not.toContain("私密");
   });
 });

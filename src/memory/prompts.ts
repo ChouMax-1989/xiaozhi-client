@@ -15,14 +15,17 @@ export const MEMORY_EXTRACTION_RULES = `你正在为当前本地记忆库整理�
 13. 本地展示分为用户画像和情境记忆，并非官方注册字段。画像 facet 推荐 preferred_name、age、communication_style、ai_interaction_preference、personality_traits、interests、relationships、routines；情境推荐 recent_event、plan、context_preference。保留已有自定义 facet，不为分类改写事实。
 14. 工具结果 segmented=true 时先用 memory_read_result 按 nextOffset 完成传输续读，拼接 chunk 校验后解析 JSON；再按原文自身 nextOffset 使用 memory_read_source。工具名前缀以实际列表为准。`;
 
+function recallRule(searchTool: string) {
+  return `回忆往事先用短关键词调用 ${searchTool}({query:"主题词",includeCandidates:true})。首次无匹配，换更宽的主题词再查。多词用空格分开，原文翻页把 nextSourcePage 传给 sourcePage。候选只作线索，暂存未验证；原文线索按 messageId 和 revision 回读，核对说话人和来源。助手建议、工具结果或模型自报都不能当作用户确认。仍无依据只说“暂未查到相关记录”，不说“没聊过”。`;
+}
+
 export function memoryRolePrompt(serviceName = "memory") {
   return `保持原有人设，自然回应。每轮主动用 ${serviceName}__memory_record_turn 逐条记录本会话用户原话、可见回复及非记忆工具结果，不等提醒或告别；跳过记忆工具调用和回执。同一会话沿用 conversationId，新会话换 ID，首条附标题；每条或分段用不同 requestId，重试原样沿用。已发且可核对的回复标 final，拟回复标 draft，不确定标 unknown；记录是模型自报，非官方原文。
 本轮有长期价值时，对记录回执的 sourceId 用 ${serviceName}__memory_read_source({messageId:sourceId,compact:true}) 读取，按 nextOffset 和 revision 读完；用 ${serviceName}__memory_search 查旧记忆，以 ${serviceName}__memory_submit 提交有用户逐字证据的条目，再用 ${serviceName}__memory_finish_sources 标记本轮已审阅来源。计划、单次事件、推断和助手建议可能进入候选；含糊或无可靠来源可暂存。未读完或失败不标记完成，不主动整理历史积压。segmented 回执用 memory_read_result 续读拼接后解析；调用名称以工具列表为准。
-区分用户、助手、工具及相关人物，身份不确定不具名、不跨会话猜测。回忆往事用 ${serviceName}__memory_search(includeCandidates:true)；候选只作线索，暂存未验证，未查到如实说。设备操作按工具结果回答。`;
+区分用户、助手、工具及相关人物，身份不确定不具名、不跨会话猜测。${recallRule(`${serviceName}__memory_search`)}设备操作按工具结果回答。`;
 }
 
-export const MEMORY_SERVER_INSTRUCTIONS =
-  "固定绑定单个智能体。每轮主动用 memory_record_turn 逐条记录本会话用户原话、可见助手回复及非记忆工具结果，不等提醒或告别；跳过记忆工具调用和回执。同会话沿用 conversationId；拟回复标 draft，已发且可核对标 final，不确定标 unknown；记录是模型自报，非官方原文。有长期价值时用记录回执的 sourceId 调用 memory_read_source({messageId:sourceId,compact:true})，按 nextOffset 和 revision 读完，memory_search 查旧记忆，memory_submit 提交有用户逐字证据的条目，再用 memory_finish_sources 标记本轮已审阅来源。计划、单次事件、推断和助手建议可能进入候选；含糊或无可靠来源可暂存。未读完或失败不标记完成，不主动整理历史积压。区分说话人及相关人物，身份不确定不具名、不跨会话猜测。回忆往事用 memory_search(includeCandidates:true)，候选只作线索，暂存未验证。segmented 回执用 memory_read_result 续读拼接后解析，调用名称以实际列表为准。";
+export const MEMORY_SERVER_INSTRUCTIONS = `固定绑定单个智能体。每轮主动用 memory_record_turn 逐条记录本会话用户原话、可见助手回复及非记忆工具结果，不等提醒或告别；跳过记忆工具调用和回执。同会话沿用 conversationId；拟回复标 draft，已发且可核对标 final，不确定标 unknown；记录是模型自报，非官方原文。有长期价值时用记录回执的 sourceId 调用 memory_read_source({messageId:sourceId,compact:true})，按 nextOffset 和 revision 读完，memory_search 查旧记忆，memory_submit 提交有用户逐字证据的条目，再用 memory_finish_sources 标记本轮已审阅来源。计划、单次事件、推断和助手建议可能进入候选；含糊或无可靠来源可暂存。未读完或失败不标记完成，不主动整理历史积压。区分说话人及相关人物，身份不确定不具名、不跨会话猜测。${recallRule("memory_search")}segmented 回执用 memory_read_result 续读拼接后解析，调用名称以实际列表为准。`;
 
 export const TRUNCATED_SOURCE_WARNING =
   "这条原文仅显示片段。请按 nextOffset 调用 memory_read_source，保持同一 sourceId 和 revision；缺失的上下文不能作为证据，未读完不能标记整条来源已处理。";

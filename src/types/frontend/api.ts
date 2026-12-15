@@ -113,6 +113,9 @@ export enum MCPErrorCode {
  * 工具调用记录
  */
 export interface ToolCallRecord {
+  callId?: string;
+  viaEndpoint?: boolean;
+  diagnostic?: string;
   /** 工具名称 */
   toolName: string;
   /** 原始工具名称（如果有的话） */

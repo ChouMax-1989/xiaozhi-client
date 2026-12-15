@@ -139,7 +139,7 @@ describe("McpEndpointSettingButton", () => {
 
       expect(screen.getByText("配置小智服务端接入点")).toBeInTheDocument();
       expect(
-        screen.getByText("点击保存后，需要重启服务才会生效。")
+        screen.getByText("连接并完成 MCP 初始化后，接入点显示为已连接。")
       ).toBeInTheDocument();
     });
 
@@ -213,27 +213,21 @@ describe("McpEndpointSettingButton", () => {
       });
     });
 
-    it("应该正确截断长端点地址显示", async () => {
-      const longEndpoint =
-        "wss://very-long-endpoint-address-that-should-be-truncated-for-display-purposes.example.com/mcp/?token=very-long-token-string";
-      vi.mocked(stores.useMcpEndpoint).mockReturnValue([longEndpoint]);
-
+    it("列表和删除确认只显示主机，不泄露凭据", async () => {
+      const endpoint =
+        "wss://private-user:private-pass@relay.example/secret-path?token=secret-query#secret-fragment";
+      vi.mocked(stores.useMcpEndpoint).mockReturnValue(endpoint);
       render(<McpEndpointSettingButton />);
-
-      // 打开对话框
-      const settingsButton = screen.getByRole("button", { name: "接入点设置" });
-      await act(async () => {
-        fireEvent.click(settingsButton);
-      });
-
-      await waitFor(() => {
-        // 查找包含截断端点地址的元素
-        const endpointElement = screen.getByText(
-          "wss://very-long-endpoint-addre...ken-string"
-        );
-        expect(endpointElement).toBeInTheDocument();
-        expect(endpointElement.textContent).toContain("...");
-      });
+      fireEvent.click(screen.getByRole("button", { name: "接入点设置" }));
+      expect(
+        await screen.findByText("接入点 1 · wss://relay.example")
+      ).toBeVisible();
+      expect(document.body.textContent).not.toMatch(/private-|secret-/);
+      fireEvent.click(screen.getByTitle("删除此接入点"));
+      expect(
+        await screen.findByText(/确定要删除接入点.*relay.example/)
+      ).toBeVisible();
+      expect(document.body.textContent).not.toMatch(/private-|secret-/);
     });
   });
 
@@ -304,53 +298,105 @@ describe("McpEndpointSettingButton", () => {
       });
     });
 
-    it("应该显示操作中状态", async () => {
-      render(<McpEndpointSettingButton />);
-
-      // 打开对话框
-      const settingsButton = screen.getByRole("button", { name: "接入点设置" });
-      await act(async () => {
-        fireEvent.click(settingsButton);
-      });
-
-      // 等待对话框完全加载
-      await waitFor(() => {
-        expect(screen.getByText("配置小智服务端接入点")).toBeInTheDocument();
-      });
-
-      // 查找连接按钮
-      const connectButtons = screen.getAllByTitle("连接");
-      expect(connectButtons.length).toBeGreaterThan(0);
-
-      // 由于在测试环境中，操作中状态可能很快完成，我们主要验证：
-      // 1. API被调用
-      // 2. 按钮在操作期间被禁用（这是操作中状态的一个重要表现）
-
-      // 点击连接按钮
-      await act(async () => {
-        fireEvent.click(connectButtons[0]);
-      });
-
-      // 验证API被调用
-      expect(api.apiClient.connectEndpoint).toHaveBeenCalled();
-
-      // 验证按钮是否被禁用（操作中状态的体现）
-      // 由于是异步操作，我们检查是否有任何按钮被禁用
-      const disabledButtons = screen
-        .getAllByRole("button")
-        .filter(
-          (button) =>
-            button.hasAttribute("disabled") ||
-            (button as HTMLButtonElement).disabled
-        );
-
-      // 如果有按钮被禁用，说明操作中状态有效
-      if (disabledButtons.length > 0) {
-        expect(disabledButtons.length).toBeGreaterThan(0);
+    it("初始化完成后自动变为已连接，查询失败后可恢复，关闭即停止刷新", async () => {
+      vi.useFakeTimers();
+      try {
+        const endpoint = mockEndpoints[0];
+        const status = {
+          endpoint,
+          connected: true,
+          initialized: false,
+          isReconnecting: false,
+          reconnectAttempts: 0,
+          reconnectDelay: 0,
+        };
+        vi.mocked(stores.useMcpEndpoint).mockReturnValue(endpoint);
+        const query = vi
+          .mocked(api.apiClient.getEndpointStatus)
+          .mockResolvedValueOnce(status)
+          .mockResolvedValueOnce({ ...status, initialized: true })
+          .mockRejectedValueOnce(new Error(endpoint))
+          .mockResolvedValue({
+            ...status,
+            connected: false,
+            isReconnecting: true,
+          });
+        render(<McpEndpointSettingButton />);
+        expect(query).not.toHaveBeenCalled();
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "接入点设置" }));
+        });
+        expect(screen.getByText("等待初始化")).toBeVisible();
+        expect(screen.queryByText("已连接")).toBeNull();
+        expect(screen.getByTitle("断开连接")).toBeEnabled();
+        for (const label of ["已连接", "状态未知", "正在重连"]) {
+          await act(() => vi.advanceTimersByTimeAsync(5000));
+          expect(screen.getByText(label)).toBeVisible();
+        }
+        expect(document.body.textContent).not.toContain("test1");
+        fireEvent.click(screen.getByRole("button", { name: /close/i }));
+        await act(() => vi.advanceTimersByTimeAsync(20000));
+        expect(query).toHaveBeenCalledTimes(4);
+      } finally {
+        vi.useRealTimers();
       }
+    });
 
-      // 测试通过的基本条件是API被正确调用
-      expect(api.apiClient.connectEndpoint).toHaveBeenCalledTimes(1);
+    it("连接操作期间忽略迟到的轮询结果，并在操作后重新读取初始化状态", async () => {
+      vi.useFakeTimers();
+      try {
+        const endpoint = mockEndpoints[1];
+        const status = {
+          endpoint,
+          connected: false,
+          initialized: false,
+          isReconnecting: false,
+          reconnectAttempts: 0,
+          reconnectDelay: 0,
+        };
+        let finishPoll!: (next: api.EndpointStatusResponse) => void;
+        let finishCommand!: () => void;
+        vi.mocked(stores.useMcpEndpoint).mockReturnValue(endpoint);
+        const query = vi
+          .mocked(api.apiClient.getEndpointStatus)
+          .mockResolvedValueOnce(status)
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finishPoll = resolve;
+              })
+          )
+          .mockResolvedValue({ ...status, connected: true });
+        vi.mocked(api.apiClient.connectEndpoint).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishCommand = resolve;
+            })
+        );
+        render(<McpEndpointSettingButton />);
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "接入点设置" }));
+        });
+        await act(() => vi.advanceTimersByTimeAsync(20000));
+        expect(query).toHaveBeenCalledTimes(2);
+        fireEvent.click(screen.getByTitle("连接"));
+        expect(screen.getByText("操作中")).toBeVisible();
+        expect(screen.getByTitle("连接")).toBeDisabled();
+        fireEvent.click(screen.getByRole("button", { name: /close/i }));
+        fireEvent.click(screen.getByRole("button", { name: "接入点设置" }));
+        expect(screen.getByTitle("连接")).toBeDisabled();
+        await act(async () => {
+          finishCommand();
+        });
+        expect(screen.getByText("等待初始化")).toBeVisible();
+        await act(async () => {
+          finishPoll({ ...status, connected: true, initialized: true });
+        });
+        expect(screen.getByText("等待初始化")).toBeVisible();
+        expect(query).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -1008,31 +1054,6 @@ describe("McpEndpointSettingButton", () => {
   });
 
   describe("辅助函数测试", () => {
-    it("应该正确截断端点地址", () => {
-      // 测试sliceEndpoint函数的逻辑
-      const shortEndpoint = "ws://localhost:8080";
-      const longEndpoint =
-        "wss://very-long-endpoint-address-that-should-be-truncated-for-display-purposes.example.com/mcp/?token=very-long-token-string";
-
-      // 模拟 sliceEndpoint 函数的逻辑
-      const sliceEndpoint = (endpoint: string) => {
-        return `${endpoint.slice(0, 30)}...${endpoint.slice(-10)}`;
-      };
-
-      // 短地址不会被截断（实际组件逻辑）
-      if (shortEndpoint.length <= 40) {
-        expect(shortEndpoint).toBe(shortEndpoint);
-      }
-
-      // 长地址会被截断
-      const truncatedLong = sliceEndpoint(longEndpoint);
-      expect(truncatedLong).toBe("wss://very-long-endpoint-addre...ken-string");
-      expect(truncatedLong).toContain("...");
-      expect(truncatedLong.length).toBe(43); // 30 + 3(...) + 10
-      expect(truncatedLong.slice(0, 30)).toBe("wss://very-long-endpoint-addre");
-      expect(truncatedLong.slice(-10)).toBe("ken-string");
-    });
-
     it("应该正确验证端点格式", () => {
       // 测试validateEndpoint函数的逻辑
       const validateEndpoint = (endpoint: string): string | null => {

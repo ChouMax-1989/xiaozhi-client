@@ -48,7 +48,7 @@ const memoryToolDescriptions = new Map<string, string>([
   ],
   ["memory_read_sources", "分批读取待整理的对话消息，供小智提炼记忆。"],
   ["memory_read_source", "查看一条消息的原文，长消息可以分段读完。"],
-  ["memory_search", "按关键词查找记忆，默认只显示已生效的正式记忆。"],
+  ["memory_search", "按关键词查找记忆，无有效正式匹配时可查看归档原文线索。"],
   ["memory_submit", "根据引用的原文新增、更新或补充一条记忆。"],
   ["memory_capture_candidate", "暂存尚未核实的信息，作为候选记忆留待确认。"],
   ["memory_finish_sources", "把已经审阅的原文标记为已处理。"],

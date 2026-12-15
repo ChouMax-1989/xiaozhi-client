@@ -10,20 +10,15 @@ import type {
   XiaozhiTokenPayload,
 } from "./types.js";
 
-/**
- * 截断端点 URL 用于日志显示
- *
- * @param endpoint - 完整的端点 URL
- * @returns 截断后的 URL
- *
- * @example
- * ```typescript
- * sliceEndpoint("ws://very-long-endpoint-url-here.example.com/endpoint")
- * // 返回: "ws://very-long-endpoint-u...e.com/endpoint"
- * ```
- */
+/** 日志只显示接入点来源，隐藏认证信息、路径、查询参数和片段。 */
 export function sliceEndpoint(endpoint: string): string {
-  return `${endpoint.slice(0, 30)}...${endpoint.slice(-10)}`;
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol === "ws:" || url.protocol === "wss:") return url.origin;
+  } catch {
+    // 解析失败时也不能回显原始输入。
+  }
+  return "[无效接入点]";
 }
 
 /**

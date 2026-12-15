@@ -892,10 +892,14 @@ export class ApiClient {
   /**
    * 获取接入点状态
    */
-  async getEndpointStatus(endpoint: string): Promise<EndpointStatusResponse> {
+  async getEndpointStatus(
+    endpoint: string,
+    signal?: AbortSignal
+  ): Promise<EndpointStatusResponse> {
     const response: ApiResponse<EndpointStatusResponse> = await this.request(
       "/api/endpoint/status",
       {
+        signal,
         method: "POST",
         body: JSON.stringify({ endpoint }),
       }

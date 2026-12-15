@@ -137,7 +137,7 @@ export function MemoryEntries({
         <Alert>
           <AlertTitle>候选内容需要结合原话核验</AlertTitle>
           <AlertDescription>
-            推断、助手建议等内容会保留为候选。页面不会直接批准候选，也不会把暂存文字当成原始证据。
+            打开详情核对用户原话，填写这条记忆属于谁，再确认转为正式记忆。助手回复和暂存文字不能作为确认依据。
           </AlertDescription>
         </Alert>
       ) : null}

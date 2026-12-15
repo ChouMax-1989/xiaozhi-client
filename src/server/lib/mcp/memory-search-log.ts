@@ -1,5 +1,57 @@
 import type { ToolCallResult } from "@/mcp-core";
 
+const diagnostics = [
+  "INVALID_ARGUMENTS",
+  "REQUEST_ID_CONFLICT",
+  "CURSOR_EXPIRED",
+  "INVALID_OFFSET",
+  "SOURCE_CHANGED",
+  "MEMORY_ERROR",
+  "INTERNAL_ERROR",
+  "CALL_FAILED",
+  "RECORDED",
+  "DUPLICATE",
+  "MORE_SEGMENTS",
+  "LAST_SEGMENT",
+] as const;
+export type MemoryDiagnostic = (typeof diagnostics)[number];
+
+export function safeDiagnostic(code: unknown): MemoryDiagnostic | undefined {
+  return diagnostics.find((value) => value === code);
+}
+
+/** 只记录固定分类，绝不把模型的参数、回执文本或异常原文当成日志字段。 */
+export function memoryDiagnostic(
+  name: string,
+  result: ToolCallResult
+): MemoryDiagnostic | undefined {
+  const item = result.content?.[0];
+  if (item?.type === "text" && typeof item.text === "string") {
+    try {
+      const payload = JSON.parse(item.text);
+      if (result.isError) {
+        const code = safeDiagnostic(payload?.code);
+        return code &&
+          !["RECORDED", "DUPLICATE", "MORE_SEGMENTS", "LAST_SEGMENT"].includes(
+            code
+          )
+          ? code
+          : "MEMORY_ERROR";
+      }
+      if (payload?.segmented === true)
+        return payload.nextOffset === null ? "LAST_SEGMENT" : "MORE_SEGMENTS";
+      if (
+        name === "memory_record_turn" &&
+        typeof payload?.duplicate === "boolean"
+      )
+        return payload.duplicate ? "DUPLICATE" : "RECORDED";
+    } catch {
+      // 非标准或旧版回执不尝试按正文推测原因。
+    }
+  }
+  return result.isError ? "MEMORY_ERROR" : undefined;
+}
+
 export function isMemorySearch(name: unknown): boolean {
   return typeof name === "string" && /(?:^|__)memory_search$/u.test(name);
 }

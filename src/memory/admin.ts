@@ -85,6 +85,20 @@ const requestSchema = z.discriminatedUnion("action", [
     .strict(),
   z
     .object({
+      action: z.literal("confirm"),
+      id: identifierSchema,
+      revision: revisionSchema,
+      person: z
+        .string()
+        .trim()
+        .min(1)
+        .max(100)
+        .regex(/^[^\p{Cc}]+$/u),
+      reason: z.string().trim().min(1).max(1000).optional(),
+    })
+    .strict(),
+  z
+    .object({
       action: z.literal("retire"),
       id: identifierSchema,
       revision: revisionSchema,
@@ -234,6 +248,14 @@ export async function executeAdminRequest(
         break;
       case "operations":
         data = store.listAdminOperations(input.limit);
+        break;
+      case "confirm":
+        data = store.confirmCandidate(
+          input.id,
+          input.revision,
+          input.person,
+          input.reason
+        );
         break;
       case "retire":
         data = store.retire(input.id, input.revision, input.reason);

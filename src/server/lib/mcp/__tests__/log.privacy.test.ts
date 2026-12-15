@@ -33,6 +33,30 @@ describe("记忆日志的真实文件写入与查询", () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  it("固定错误码可回查，伪造诊断和非随机编号不落盘", async () => {
+    const record = {
+      toolName: "memory_record_turn",
+      success: false,
+      viaEndpoint: true,
+    };
+    await writer.recordToolCall({
+      ...record,
+      diagnostic: "INVALID_ARGUMENTS",
+      callId: "c527ade2-28e5-4bdc-a012-fda4523c1525",
+    });
+    await writer.recordToolCall({
+      ...record,
+      diagnostic: "私密信息" as never,
+      callId: "私密信息",
+    });
+    expect(readFileSync(filePath, "utf8")).not.toContain("私密");
+    const result = await reader.getToolCallLogs();
+    expect(JSON.stringify(result)).toContain("INVALID_ARGUMENTS");
+    expect(JSON.stringify(result)).toContain(
+      "c527ade2-28e5-4bdc-a012-fda4523c1525"
+    );
+  });
+
   it("记忆原话和异常不落盘，名称、成功状态和耗时仍可查询", async () => {
     const secret = "家人明确说过的私密原话";
     const record: ToolCallRecord = {

@@ -358,6 +358,35 @@ describe("MCPConnection", () => {
       );
     });
 
+    it.each([false, true])(
+      "工具返回错误时不报告成功也不泄漏正文，是否经历会话重试：%s",
+      async (retry) => {
+        const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        const result = {
+          isError: true,
+          content: [{ type: "text", text: "私密原话" }],
+        };
+        if (retry)
+          mockClient.callTool.mockRejectedValueOnce(
+            new Error("Session expired")
+          );
+        mockClient.callTool.mockResolvedValue(result);
+        await expect(connection.callTool("memory_search", {})).resolves.toBe(
+          result
+        );
+        expect(mockClient.callTool).toHaveBeenCalledTimes(retry ? 2 : 1);
+        expect(error).toHaveBeenCalledWith(
+          expect.stringContaining("工具返回错误")
+        );
+        const logs = JSON.stringify([debug.mock.calls, error.mock.calls]);
+        expect(logs).not.toContain("调用成功");
+        expect(logs).not.toContain("私密原话");
+        debug.mockRestore();
+        error.mockRestore();
+      }
+    );
+
     it("记忆调用不记录原话，但真实参数和返回对象保持不变", async () => {
       const secret = "家庭记忆中的私密原话";
       const debug = vi.spyOn(console, "debug").mockImplementation(() => {});

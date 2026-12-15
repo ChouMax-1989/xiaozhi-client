@@ -27,13 +27,14 @@ import {
   MEMORY_EXTRACTION_RULES,
   memoryRolePrompt,
 } from "../../memory/prompts.js";
-import type {
-  MemoryAdminCounts,
-  MemoryAdminOverview,
-  MemoryAdminRequest,
-  MemoryAdminSettings,
-  MemorySettingsInput,
-  MemorySyncJob,
+import {
+  CONFIRM_ERRORS,
+  type MemoryAdminCounts,
+  type MemoryAdminOverview,
+  type MemoryAdminRequest,
+  type MemoryAdminSettings,
+  type MemorySettingsInput,
+  type MemorySyncJob,
 } from "../../types/memory-admin.js";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
@@ -143,6 +144,7 @@ function memoryEntry(file: "admin.js" | "stdio.js"): string {
 }
 
 const SAFE_WORKER_ERRORS = new Set([
+  ...Object.values(CONFIRM_ERRORS),
   "记忆不存在或已删除。",
   "目标记忆版本已改变，请刷新后重试。",
   "该请求涉及已删除记忆，不能重试恢复。",

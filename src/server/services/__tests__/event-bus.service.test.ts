@@ -70,9 +70,34 @@ describe("EventBus", () => {
 
       expect(result).toBe(true);
       expect(listener).toHaveBeenCalledWith(eventData);
+      expect(mockLogger.debug).toHaveBeenCalledWith("发射事件: config:updated");
+    });
+
+    it("接入点状态和异常按原样传递给订阅者，日志不记录令牌", () => {
+      const endpoint = "wss://example.com/mcp?token=secret";
+      const eventData = {
+        endpoint,
+        connected: true,
+        operation: "connect" as const,
+        success: true,
+        timestamp: Date.now(),
+        source: "http-api",
+      };
+      const failure = new Error(endpoint);
+      const onError = vi.fn();
+      const listener = vi.fn(() => {
+        throw failure;
+      });
+      eventBus.on("error", onError);
+      eventBus.onEvent("endpoint:status:changed", listener);
+      eventBus.emitEvent("endpoint:status:changed", eventData);
+      expect(listener).toHaveBeenCalledWith(eventData);
+      expect(onError).toHaveBeenCalledWith(failure);
       expect(mockLogger.debug).toHaveBeenCalledWith(
-        "发射事件: config:updated",
-        eventData
+        "发射事件: endpoint:status:changed"
+      );
+      expect(mockLogger.error.mock.calls.flat().join(" ")).not.toContain(
+        "secret"
       );
     });
 
@@ -322,8 +347,7 @@ describe("EventBus", () => {
 
       expect(result).toBe(false);
       expect(mockLogger.error).toHaveBeenCalledWith(
-        "发射事件失败: config:updated",
-        expect.any(Error)
+        "发射事件失败: config:updated"
       );
 
       // Restore original method
@@ -639,10 +663,7 @@ describe("EventBus", () => {
 
       eventBus.emit("error", error);
 
-      expect(mockLogger.error).toHaveBeenCalledWith(
-        "EventBus 内部错误:",
-        error
-      );
+      expect(mockLogger.error).toHaveBeenCalledWith("EventBus 内部错误");
     });
 
     it("should handle listener exceptions gracefully", () => {

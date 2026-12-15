@@ -173,6 +173,7 @@ const operationLabels: Record<string, string> = {
   add: "新增记忆",
   replace: "更正记忆",
   reinforce: "补充记忆依据",
+  confirm: "确认候选记忆",
   retire: "停用记忆",
   undo: "撤销操作",
   summarize: "生成摘要",
@@ -285,7 +286,7 @@ export function MemoryOperations({
       ) : (
         <MemoryEmpty
           title="还没有操作记录"
-          description="记忆整理、停用和撤销操作会记录在这里。"
+          description="记忆整理、确认、停用和撤销操作会记录在这里。"
         />
       )}
       <AlertDialog

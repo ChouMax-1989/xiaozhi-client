@@ -1,0 +1,10 @@
+# 可选。与 docker-compose.yml 一起使用，保留本机 HTTP 健康检查。
+services:
+  xiaozhi-client:
+    environment:
+      XIAOZHI_HTTPS_PORT: "9443"
+    ports:
+      - "${XIAOZHI_TLS_ADDRESS:?请设置 NAS 的内网 IP}:${XIAOZHI_TLS_PORT:-9999}:9443"
+    volumes:
+      - "${XIAOZHI_TLS_DIR:?请设置证书目录}/server.crt:/run/xiaozhi-tls/server.crt:ro"
+      - "${XIAOZHI_TLS_DIR:?请设置证书目录}/server.key:/run/xiaozhi-tls/server.key:ro"

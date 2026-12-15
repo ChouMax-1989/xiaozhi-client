@@ -838,6 +838,39 @@ describe("MCPServiceManager - 记忆工具别名的日志隔离", () => {
     vi.restoreAllMocks();
   });
 
+  it("端点和管理端的调用可区分，失败保留固定错误码且不暴露正文", async () => {
+    const { withToolCallId, getToolCallId } = await import(
+      "../../../../mcp-core/tool-call-context.js"
+    );
+    const failed = (code: string) => ({
+      isError: true,
+      content: [
+        { type: "text", text: JSON.stringify({ code, error: "私密原话" }) },
+      ],
+    });
+    call
+      .mockResolvedValueOnce(failed("CURSOR_EXPIRED"))
+      .mockResolvedValueOnce(failed("私密错误"));
+    const id = await withToolCallId(async () => {
+      await manager.callTool("family_recall", {});
+      return getToolCallId();
+    });
+    await manager.callTool("family_recall", {});
+    expect(id).toBeTruthy();
+    expect(record.mock.calls[0][0]).toMatchObject({
+      success: false,
+      diagnostic: "CURSOR_EXPIRED",
+      viaEndpoint: true,
+      callId: id,
+    });
+    expect(record.mock.calls[1][0]).toMatchObject({
+      success: false,
+      diagnostic: "MEMORY_ERROR",
+      viaEndpoint: false,
+    });
+    expect(JSON.stringify(record.mock.calls)).not.toContain("私密");
+  });
+
   it("别名解析到记忆原名后隐藏日志，而实际调用保留完整正文", async () => {
     const secret = "别名工具读取的家庭原话";
     const rawResult = { content: [{ type: "text", text: secret }] };

@@ -14,7 +14,11 @@ import pino from "pino";
 import type { Logger as PinoLogger } from "pino";
 import { logger } from "../../Logger.js";
 import { PathUtils } from "../../utils/path-utils.js";
-import { isMemorySearch } from "./memory-search-log.js";
+import {
+  type MemoryDiagnostic,
+  isMemorySearch,
+  safeDiagnostic,
+} from "./memory-search-log.js";
 
 // ==================== 类型定义 ====================
 
@@ -33,6 +37,9 @@ interface PinoLogObject {
  * 工具调用记录接口
  */
 export interface ToolCallRecord {
+  callId?: string;
+  viaEndpoint?: boolean;
+  diagnostic?: MemoryDiagnostic;
   toolName: string; // 工具名称
   originalToolName?: string; // 原始工具名称（未格式化的）
   serverName?: string; // 服务器名称（coze、dify、n8n、custom等）
@@ -68,6 +75,14 @@ function redactRecord(record: ToolCallRecord): ToolCallRecord {
       : MEMORY_LOG_REDACTION;
   return {
     ...record,
+    callId:
+      typeof record.callId === "string" &&
+      /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(record.callId)
+        ? record.callId
+        : undefined,
+    viaEndpoint:
+      typeof record.viaEndpoint === "boolean" ? record.viaEndpoint : undefined,
+    diagnostic: safeDiagnostic(record.diagnostic),
     arguments:
       record.arguments === undefined
         ? undefined

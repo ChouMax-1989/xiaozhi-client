@@ -57,6 +57,7 @@ import {
   roleLabel,
   subjectLabel,
 } from "./memory-common";
+import { MemoryConfirm } from "./memory-confirm";
 import { MemoryDelete } from "./memory-delete";
 
 export interface MemorySelection {
@@ -68,8 +69,24 @@ type Evidence = Omit<MemoryDetailView["sources"][number], "message"> & {
   message?: MemorySourceView | null;
 };
 
-function SourceEvidence({ source }: { source: Evidence }) {
-  const [expanded, setExpanded] = useState(false);
+function hasCurrentUserEvidence(sources: Evidence[]) {
+  return (
+    sources.length > 0 &&
+    sources.every(
+      ({ message, currentRevision, revision, quote }) =>
+        message?.role === "user" &&
+        revision === currentRevision &&
+        quote.trim().length > 0 &&
+        message.content.includes(quote)
+    )
+  );
+}
+
+function SourceEvidence({
+  source,
+  showOriginal,
+}: { source: Evidence; showOriginal: boolean }) {
+  const [expanded, setExpanded] = useState(showOriginal);
   const load = useCallback(
     (signal: AbortSignal) =>
       memoryApi.source(source.messageId, source.revision, signal),
@@ -186,6 +203,12 @@ function MemoryFacts({ memory }: { memory: MemoryRecord }) {
             <dt className="text-muted-foreground">记录时间</dt>
             <dd>{formatMemoryTime(memory.createdAt)}</dd>
           </div>
+          {memory.confirmedAt ? (
+            <div>
+              <dt className="text-muted-foreground">管理员确认时间</dt>
+              <dd>{formatMemoryTime(memory.confirmedAt)}</dd>
+            </div>
+          ) : null}
           {memory.observedAt ? (
             <div>
               <dt className="text-muted-foreground">事实观察时间</dt>
@@ -240,6 +263,7 @@ export function MemoryDetailSheet({
       ? data?.memory
       : data?.versions.find((record) => record.revision === version);
   const current = selectedVersion?.revision === data?.memory.revision;
+  const candidate = current && selectedVersion?.status === "candidate";
   const sources: Evidence[] =
     selectedVersion && data
       ? selectedVersion.sources.map(
@@ -258,6 +282,12 @@ export function MemoryDetailSheet({
         )
       : [];
 
+  function refreshCurrent() {
+    setVersion(null);
+    detail.refresh();
+    onChanged();
+  }
+
   async function retire() {
     if (!data || !reason.trim()) return;
     setRetiring(true);
@@ -270,9 +300,7 @@ export function MemoryDetailSheet({
       );
       setRetireOpen(false);
       setReason("");
-      setVersion(null);
-      detail.refresh();
-      onChanged();
+      refreshCurrent();
       toast.success("这条记忆已停用，可在操作记录中查看或撤销。");
     } catch (error) {
       setRetireError(memoryError(error));
@@ -351,7 +379,7 @@ export function MemoryDetailSheet({
                     </AlertTitle>
                     <AlertDescription>
                       当前记忆已经更新到版本 {data.memory.revision}
-                      。历史内容仅供追溯，停用操作应在当前版本进行。
+                      。历史内容仅供追溯，请在当前版本确认或停用记忆。
                     </AlertDescription>
                   </Alert>
                 ) : null}
@@ -369,8 +397,9 @@ export function MemoryDetailSheet({
                   {sources.length ? (
                     sources.map((source, index) => (
                       <SourceEvidence
-                        key={`${source.messageId}:${source.revision}:${index}`}
+                        key={`${selectedVersion.revision}:${source.messageId}:${source.revision}:${index}`}
                         source={source}
+                        showOriginal={candidate}
                       />
                     ))
                   ) : (
@@ -379,6 +408,18 @@ export function MemoryDetailSheet({
                     </p>
                   )}
                 </section>
+                {candidate ? (
+                  hasCurrentUserEvidence(sources) ? (
+                    <MemoryConfirm
+                      memory={selectedVersion}
+                      onConfirmed={refreshCurrent}
+                    />
+                  ) : (
+                    <p className="text-sm text-muted-foreground">
+                      所有引用都需要匹配当前版本的用户原话，暂时无法确认这条候选记忆。
+                    </p>
+                  )
+                ) : null}
                 <Separator />
                 {current &&
                 (selectedVersion.status === "active" ||

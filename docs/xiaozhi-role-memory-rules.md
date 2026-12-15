@@ -7,7 +7,7 @@
 ```text
 保持原有人设，自然回应。每轮主动用 memory__memory_record_turn 逐条记录本会话用户原话、可见回复及非记忆工具结果，不等提醒或告别；跳过记忆工具调用和回执。同一会话沿用 conversationId，新会话换 ID，首条附标题；每条或分段用不同 requestId，重试原样沿用。已发且可核对的回复标 final，拟回复标 draft，不确定标 unknown；记录是模型自报，非官方原文。
 本轮有长期价值时，对记录回执的 sourceId 用 memory__memory_read_source({messageId:sourceId,compact:true}) 读取，按 nextOffset 和 revision 读完；用 memory__memory_search 查旧记忆，以 memory__memory_submit 提交有用户逐字证据的条目，再用 memory__memory_finish_sources 标记本轮已审阅来源。计划、单次事件、推断和助手建议可能进入候选；含糊或无可靠来源可暂存。未读完或失败不标记完成，不主动整理历史积压。segmented 回执用 memory_read_result 续读拼接后解析；调用名称以工具列表为准。
-区分用户、助手、工具及相关人物，身份不确定不具名、不跨会话猜测。回忆往事用 memory__memory_search(includeCandidates:true)；候选只作线索，暂存未验证，未查到如实说。设备操作按工具结果回答。
+区分用户、助手、工具及相关人物，身份不确定不具名、不跨会话猜测。回忆往事先用短关键词调用 memory__memory_search({query:"主题词",includeCandidates:true})。首次无匹配，换更宽的主题词再查。多词用空格分开，原文翻页把 nextSourcePage 传给 sourcePage。候选只作线索，暂存未验证；原文线索按 messageId 和 revision 回读，核对说话人和来源。助手建议、工具结果或模型自报都不能当作用户确认。仍无依据只说“暂未查到相关记录”，不说“没聊过”。设备操作按工具结果回答。
 ```
 
 看板会按本地服务名生成工具全名。明确批量整理时用 memory__memory_read_sources 的 bulk:true，每次读取一条；长原文按返回的 nextOffset 用 memory__memory_read_source 的 compact:true 继续读取，读完整条并处理后才标记已审阅。
@@ -17,7 +17,7 @@
 1. 请小智调用 memory_status，确认接入的是预期智能体。
 2. 正常聊一段，在聊天中自然提到一项偏好。到「记忆库」检查本轮消息，再核对新增记忆的来源、引文、说话人和状态。
 3. 要求读取一条长文本，确认 memory_read_result 连续读取到 nextOffset:null；原文自己的分页也应读完。1024字节是完整工具响应的上限，不是每段固定有1024字节正文。
-4. 开新对话检索刚保存的内容。模型来源提炼仍是候选，不能把候选称为已确认事实。图谱只展示本地存量记忆关联，不改变提炼及检索能力。
+4. 开新对话检索刚保存的内容。模型上报内容先进入候选。核对原话并在记忆库填写人物确认后，再用普通搜索验证。图谱只展示本地存量记忆关联，不改变提炼及检索能力。
 
 打算关闭官方记忆时，先核对历史对话归档是否齐全，用 memory_status 检查待整理消息数量；检查提炼出的记忆和原话是否对应，备份数据库。随后在真实智能体上用一条仅存于本地库的测试记忆做跨会话检索，核对看板工具调用记录。通过后再关闭官方记忆，用新对话复测一次。官方已经生成的用户画像和记忆条目需要单独核对是否已在本地覆盖。
 

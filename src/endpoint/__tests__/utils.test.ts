@@ -17,56 +17,23 @@ import {
 
 describe("工具函数测试", () => {
   describe("sliceEndpoint", () => {
-    it("应该正确截断长 URL", () => {
-      const longUrl =
-        "ws://very-long-endpoint-url-here.example.com/very/long/path/endpoint";
-      const result = sliceEndpoint(longUrl);
-      // 前30个字符 + ... + 后10个字符（h/endpoint）
-      expect(result).toBe("ws://very-long-endpoint-url-he...h/endpoint");
+    it("只保留协议、主机和端口", () => {
+      expect(sliceEndpoint("ws://localhost:3000/endpoint")).toBe(
+        "ws://localhost:3000"
+      );
+      expect(
+        sliceEndpoint(
+          "wss://user:pass@secure.example.com/private?token=secret#fragment"
+        )
+      ).toBe("wss://secure.example.com");
     });
 
-    it("应该正确截断中等长度 URL", () => {
-      const url = "ws://example.com/endpoint";
-      const result = sliceEndpoint(url);
-      // 前30个字符 + ... + 后10个字符（m/endpoint）
-      expect(result).toBe("ws://example.com/endpoint...m/endpoint");
-    });
-
-    it("应该处理短 URL", () => {
-      const url = "ws://localhost:3000";
-      const result = sliceEndpoint(url);
-      // 前30个字符 + ... + 后10个字符（lhost:3000）
-      expect(result).toBe("ws://localhost:3000...lhost:3000");
-    });
-
-    it("应该正确处理 wss 协议", () => {
-      const url = "wss://secure.example.com/endpoint";
-      const result = sliceEndpoint(url);
-      // 前30个字符 + ... + 后10个字符（m/endpoint）
-      expect(result).toBe("wss://secure.example.com/endpo...m/endpoint");
-    });
-
-    it("应该保持截断格式一致", () => {
-      const url1 = `ws://${"a".repeat(50)}.com/endpoint`;
-      const url2 = `ws://${"b".repeat(50)}.com/endpoint`;
-      const result1 = sliceEndpoint(url1);
-      const result2 = sliceEndpoint(url2);
-
-      // 验证格式：开头30个字符 + ... + 结尾10个字符
-      expect(result1.length).toBe(30 + 3 + 10);
-      expect(result2.length).toBe(30 + 3 + 10);
-      expect(result1).toContain("...");
-      expect(result2).toContain("...");
-    });
-
-    it("应该截断超长 URL", () => {
-      const url = `ws://${"a".repeat(50)}.com/endpoint`;
-      const result = sliceEndpoint(url);
-      // 前30个字符 + ... + 后10个字符
-      expect(result.length).toBe(30 + 3 + 10);
-      expect(result).toContain("...");
-      expect(result.endsWith("m/endpoint")).toBe(true);
-    });
+    it.each(["错误地址?token=secret", "data:text/plain,secret"])(
+      "无效地址不回显输入 %s",
+      (url) => {
+        expect(sliceEndpoint(url)).toBe("[无效接入点]");
+      }
+    );
   });
 
   describe("validateToolCallParams", () => {

@@ -38,6 +38,7 @@ declare module "ws" {
   }
 
   interface WebSocketServerOptions {
+    autoPong?: boolean;
     host?: string;
     port?: number;
     backlog?: number;

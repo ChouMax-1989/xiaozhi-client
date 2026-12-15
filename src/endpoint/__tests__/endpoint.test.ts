@@ -24,10 +24,15 @@ vi.mock("ws", () => {
       });
     }
 
-    send(data: string): void {
+    send(data: string, callback?: (error?: Error) => void): void {
       if (this.readyState !== MockWebSocket.OPEN) {
         throw new Error("WebSocket is not open");
       }
+      callback?.();
+    }
+
+    ping(data: string): void {
+      setImmediate(() => this.emit("pong", Buffer.from(data)));
     }
 
     close(code?: number, reason?: string): void {
@@ -499,7 +504,87 @@ describe("Endpoint", () => {
     });
   });
 
-  describe("sendErrorResponse", () => {
+  describe("回包与调用结果日志", () => {
+    it.each(["工具错误", "响应超限", "同步异常", "回调报错", "正常写出"])(
+      "%s 时正确区分工具结果和回包状态",
+      async (outcome) => {
+        const info = vi.spyOn(console, "info");
+        const error = vi.spyOn(console, "error");
+        const warn = vi.spyOn(console, "warn");
+        const debug = vi.spyOn(console, "debug");
+        const rawText =
+          outcome === "响应超限" ? "私密原文".repeat(1024) : "私密原文";
+        const adapter = createMockMCPManager(async () => ({
+          isError: outcome === "工具错误",
+          content: [{ type: "text", text: rawText }],
+        }));
+        const ep = new Endpoint(testUrl, adapter);
+        await ep.connect();
+        const ws = (ep as any).ws;
+        if (outcome === "同步异常")
+          ws.send = () => {
+            throw new Error("私密异常");
+          };
+        if (outcome === "回调报错")
+          ws.send = (_: string, cb: (error: Error) => void) =>
+            setImmediate(() => cb(new Error("私密异常")));
+        await (ep as any).handleMessage({
+          jsonrpc: "2.0",
+          id: "私密编号",
+          method: "tools/call",
+          params: {
+            name: "memory__memory_search",
+            arguments: { query: "私密问题" },
+          },
+        });
+        const callId = info.mock.calls.find(
+          ([msg]) => msg === "开始处理工具调用"
+        )?.[1].callId;
+        expect(callId).toEqual(expect.any(String));
+        if (outcome === "正常写出") {
+          expect(info).toHaveBeenCalledWith(
+            "工具调用成功",
+            expect.objectContaining({ callId, sent: true })
+          );
+        } else {
+          expect(info).not.toHaveBeenCalledWith(
+            "工具调用成功",
+            expect.anything()
+          );
+          if (outcome === "工具错误" || outcome === "响应超限") {
+            expect(error).toHaveBeenCalledWith(
+              "工具调用失败",
+              expect.objectContaining({ callId, sent: true })
+            );
+          } else {
+            expect(warn).toHaveBeenCalledWith(
+              "工具结果未发送",
+              expect.objectContaining({ callId, sent: false })
+            );
+          }
+        }
+        const spies = [info, error, warn, debug];
+        expect(
+          JSON.stringify(spies.map((spy) => spy.mock.calls))
+        ).not.toContain("私密");
+        for (const spy of spies) spy.mockRestore();
+        await ep.disconnect();
+      }
+    );
+
+    it("初始化写出失败后不能显示为初始化成功", async () => {
+      await endpoint.connect();
+      (endpoint as any).ws.send = () => {
+        throw new Error("发送失败");
+      };
+      await (endpoint as any).handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+      });
+      expect(endpoint.isInitialized()).toBe(false);
+      await endpoint.disconnect();
+    });
     it("应该成功发送错误响应", async () => {
       const consoleErrorSpy = vi.spyOn(console, "error");
       const consoleDebugSpy = vi.spyOn(console, "debug");
@@ -579,13 +664,9 @@ describe("Endpoint", () => {
 
         // 验证错误被记录
         expect(consoleErrorSpy).toHaveBeenCalledWith(
-          "发送错误响应失败:",
+          "发送响应失败",
           expect.objectContaining({
-            id: "test-2",
-            errorResponse: expect.any(Object),
-            sendError: expect.objectContaining({
-              message: "WebSocket send failed",
-            }),
+            callId: expect.any(String),
           })
         );
 
@@ -626,9 +707,9 @@ describe("Endpoint", () => {
 
       // 验证无法发送错误响应的日志
       expect(consoleErrorSpy).toHaveBeenCalledWith(
-        "无法发送错误响应",
+        "无法发送响应",
         expect.objectContaining({
-          id: "test-3",
+          callId: expect.any(String),
           isConnected: false,
         })
       );
@@ -671,9 +752,9 @@ describe("Endpoint", () => {
 
         // 验证无法发送错误响应的日志
         expect(consoleErrorSpy).toHaveBeenCalledWith(
-          "无法发送错误响应",
+          "无法发送响应",
           expect.objectContaining({
-            id: "test-4",
+            callId: expect.any(String),
             isConnected: true,
             wsReadyState: 2,
           })

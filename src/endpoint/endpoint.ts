@@ -13,21 +13,27 @@
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import WebSocket from "ws";
-import { isMemoryToolName } from "../mcp-core/index.js";
+import {
+  getToolCallId,
+  isMemoryToolName,
+  withToolCallId,
+} from "../mcp-core/index.js";
+import { McpSessionActivity } from "./mcp-session-activity.js";
 import type { ExtendedMCPMessage, MCPMessage } from "./mcp.js";
 import type {
   EndpointConnectionStatus,
+  EndpointHeartbeatOptions,
   IMCPServiceManager,
   ToolCallResult,
 } from "./types.js";
 import {
   ConnectionState,
+  EndpointConnectionCancelledError,
   ToolCallError as ToolCallErrorClass,
   ToolCallErrorCode as ToolCallErrorCodeEnum,
   ensureToolJSONSchema as ensureToolJSONSchemaFn,
 } from "./types.js";
-import { validateToolCallParams } from "./utils.js";
-import { sliceEndpoint } from "./utils.js";
+import { sliceEndpoint, validateToolCallParams } from "./utils.js";
 
 // 导出错误类型供外部使用
 export {
@@ -35,10 +41,20 @@ export {
   ToolCallErrorClass as ToolCallError,
 };
 
+// Node 会把超出定时器范围的延迟缩短为 1ms。
+function validTimerDelay(value: number | undefined, fallback: number): number {
+  return value !== undefined &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= 2_147_483_647
+    ? value
+    : fallback;
+}
+
 /**
  * Endpoint.create() 工厂方法配置接口
  */
-export interface EndpointCreateConfig {
+export interface EndpointCreateConfig extends EndpointHeartbeatOptions {
   /** 小智接入点 URL */
   endpointUrl: string;
   /** MCP 服务器配置（声明式） */
@@ -86,6 +102,10 @@ export class Endpoint {
 
   // 连接超时定时器
   private connectionTimeout: NodeJS.Timeout | null = null;
+  private rejectHandshake?: (reason: Error) => void;
+  private heartbeatTimer?: NodeJS.Timeout;
+  private initializationTimer?: NodeJS.Timeout;
+  private lifecycle = 0;
 
   // 工具调用超时配置
   private toolCallTimeout = 30000;
@@ -102,7 +122,8 @@ export class Endpoint {
   constructor(
     endpointUrl: string,
     mcpManager: IMCPServiceManager,
-    reconnectDelay?: number
+    reconnectDelay?: number,
+    private readonly heartbeat: EndpointHeartbeatOptions = {}
   ) {
     this.endpointUrl = endpointUrl;
     this.reconnectDelay = reconnectDelay ?? 2000;
@@ -162,7 +183,8 @@ export class Endpoint {
     return new Endpoint(
       config.endpointUrl,
       internalMCPManager,
-      config.reconnectDelay
+      config.reconnectDelay,
+      config
     );
   }
 
@@ -189,10 +211,8 @@ export class Endpoint {
         description: toolInfo.description,
         inputSchema: ensureToolJSONSchemaFn(toolInfo.inputSchema),
       }));
-    } catch (error) {
-      console.error(
-        `获取工具列表失败: ${error instanceof Error ? error.message : String(error)}`
-      );
+    } catch {
+      console.error("获取工具列表失败");
       return [];
     }
   }
@@ -201,60 +221,123 @@ export class Endpoint {
    * 连接小智接入点
    */
   public async connect(): Promise<void> {
-    // 初始化 MCP 适配器
-    await this.mcpAdapter.initialize();
-
-    // 如果正在连接中，等待当前连接完成
     if (this.connectionState === ConnectionState.CONNECTING) {
       throw new Error("连接正在进行中，请等待连接完成");
     }
-
-    // 清理之前的连接
     this.cleanupConnection();
-
-    return this.attemptConnection();
+    this.connectionState = ConnectionState.CONNECTING;
+    const lifecycle = ++this.lifecycle;
+    try {
+      await this.mcpAdapter.initialize();
+      if (lifecycle !== this.lifecycle)
+        throw new EndpointConnectionCancelledError();
+      await this.attemptConnection();
+    } catch (error) {
+      if (lifecycle === this.lifecycle) this.cleanupConnection();
+      throw error;
+    }
   }
 
   /**
    * 尝试建立连接
    */
   private async attemptConnection(): Promise<void> {
-    this.connectionState = ConnectionState.CONNECTING;
     console.debug(`正在连接小智接入点: ${sliceEndpoint(this.endpointUrl)}`);
 
     return new Promise((resolve, reject) => {
+      this.rejectHandshake = reject;
       // 设置连接超时
       this.connectionTimeout = setTimeout(() => {
         const error = new Error("连接超时 (10000ms)");
         this.handleConnectionError(error);
-        reject(error);
       }, 10000);
 
-      this.ws = new WebSocket(this.endpointUrl);
+      const socket: WebSocket = new WebSocket(this.endpointUrl);
+      this.ws = socket;
+      let activity: McpSessionActivity;
 
-      this.ws!.on("open", () => {
+      socket.on("open", () => {
+        this.rejectHandshake = undefined;
         this.handleConnectionSuccess();
+        // 每个新连接单独等待初始化，不能让传输层 pong 无限延长等待。
+        this.initializationTimer = setTimeout(() => {
+          if (this.ws === socket && !this.serverInitialized) {
+            this.handleConnectionError(
+              new Error("MCP 连接五分钟仍未完成初始化")
+            );
+          }
+        }, 5 * 60_000).unref();
+        activity = new McpSessionActivity();
+        this.startHeartbeat(socket, activity);
         resolve();
       });
 
-      this.ws!.on("message", (data) => {
+      socket.on("message", (data) => {
         try {
           const message: MCPMessage = JSON.parse(data.toString());
-          this.handleMessage(message);
-        } catch (error) {
-          console.error("MCP 消息解析错误:", error);
+          void this.handleMessage(message, socket).catch(() => {
+            console.error("处理 MCP 消息失败");
+          });
+          activity.record(message, this.serverInitialized);
+        } catch {
+          console.error("MCP 消息解析错误");
         }
       });
 
-      this.ws!.on("close", (code, reason) => {
-        this.handleConnectionClose(code, reason.toString());
+      socket.on("close", (code) => {
+        this.handleConnectionClose(code);
       });
 
-      this.ws!.on("error", (error) => {
-        this.handleConnectionError(error);
-        reject(error);
+      socket.on("error", () => {
+        this.handleConnectionError(new Error("WebSocket 连接异常"));
       });
     });
+  }
+
+  /** 用传输层探活，MCP 长期没有工具调用也可以保持连接。 */
+  private startHeartbeat(
+    socket: WebSocket,
+    activity: McpSessionActivity
+  ): void {
+    const interval = validTimerDelay(this.heartbeat.heartbeatInterval, 30000);
+    const timeout = validTimerDelay(this.heartbeat.heartbeatTimeout, 10000);
+    let sequence = 0;
+    let pendingPing: string | undefined;
+
+    const sendProbe = (id: string, retry: boolean) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      socket.ping(id);
+      this.heartbeatTimer = setTimeout(() => {
+        if (retry) {
+          this.handleConnectionError(
+            new Error(`WebSocket 心跳连续两次超时 (${timeout}ms/次)`)
+          );
+        } else {
+          // 沿用相同标识，第一次探测的迟到响应也有效。
+          sendProbe(id, true);
+        }
+      }, timeout).unref();
+    };
+
+    const schedulePing = () => {
+      this.heartbeatTimer = setTimeout(() => {
+        pendingPing = String(++sequence);
+        sendProbe(pendingPing, false);
+      }, interval).unref();
+    };
+
+    socket.on("pong", (data: Buffer) => {
+      if (pendingPing === undefined || data.toString() !== pendingPing) return;
+      clearTimeout(this.heartbeatTimer);
+      pendingPing = undefined;
+      const reason = activity.timeoutReason();
+      if (reason) {
+        this.handleConnectionError(new Error(reason));
+        return;
+      }
+      schedulePing();
+    });
+    schedulePing();
   }
 
   /**
@@ -269,6 +352,7 @@ export class Endpoint {
 
     this.connectionStatus = true;
     this.connectionState = ConnectionState.CONNECTED;
+    this.lastError = null;
 
     console.debug("MCP WebSocket 连接已建立");
   }
@@ -289,37 +373,47 @@ export class Endpoint {
     console.error("MCP WebSocket 错误:", error.message);
 
     // 清理当前连接
-    this.cleanupConnection();
+    this.cleanupConnection(true, error);
     this.onUnexpectedDisconnect?.(error.message);
   }
 
   /**
    * 处理连接关闭
    */
-  private handleConnectionClose(code: number, reason: string): void {
-    this.connectionStatus = false;
-    this.serverInitialized = false;
-    this.connectionState = ConnectionState.DISCONNECTED;
-    console.info(`小智连接已关闭 (代码: ${code}, 原因: ${reason})`);
+  private handleConnectionClose(code: number): void {
+    this.cleanupConnection(false, new Error(`连接已关闭 (${code})`));
+    console.info(`小智连接已关闭 (代码: ${code})`);
     this.onUnexpectedDisconnect?.();
   }
 
   /**
    * 清理连接资源
    */
-  private cleanupConnection(): void {
+  private cleanupConnection(terminate = false, handshakeError?: Error): void {
+    this.rejectHandshake?.(
+      handshakeError ?? new EndpointConnectionCancelledError()
+    );
+    this.rejectHandshake = undefined;
+    clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+    clearTimeout(this.initializationTimer);
+    this.initializationTimer = undefined;
     // 清理 WebSocket
     if (this.ws) {
       this.ws.removeAllListeners();
 
       try {
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.close(1000, "Cleaning up connection");
-        } else if (this.ws.readyState === WebSocket.CONNECTING) {
+        if (this.ws.readyState === WebSocket.CONNECTING) {
+          // ws 中止握手后还会异步发出 error。
+          this.ws.once("error", () => {});
           this.ws.terminate();
+        } else if (terminate) {
+          this.ws.terminate();
+        } else if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.close(1000, "Cleaning up connection");
         }
-      } catch (error) {
-        console.debug("WebSocket 关闭时出现错误（已忽略）:", error);
+      } catch {
+        console.debug("WebSocket 关闭时出现错误（已忽略）");
       }
 
       this.ws = null;
@@ -342,107 +436,104 @@ export class Endpoint {
   /**
    * 处理 MCP 消息
    */
-  private handleMessage(message: MCPMessage): void {
-    // console.debug("收到 MCP 消息:", JSON.stringify(message, null, 2));
-
-    if (!message.method) {
-      console.debug("收到没有 method 字段的消息，忽略");
-      return;
-    }
-
+  private async handleMessage(
+    message: MCPMessage,
+    socket = this.ws
+  ): Promise<void> {
+    if (message?.jsonrpc !== "2.0" || !message.method) return;
     switch (message.method) {
-      case "initialize":
-        this.sendResponse(message.id, {
-          protocolVersion: "2024-11-05",
-          capabilities: {
-            tools: { listChanged: false },
-            logging: {},
-          },
-          serverInfo: {
-            name: "xiaozhi-mcp-server",
-            version: "1.0.0",
+      case "initialize": {
+        if (typeof message.id !== "string" && typeof message.id !== "number")
+          return;
+        const sent = await this.sendFrame(socket, {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: {
+              tools: { listChanged: false },
+              logging: {},
+            },
+            serverInfo: {
+              name: "xiaozhi-mcp-server",
+              version: "1.0.0",
+            },
           },
         });
-        this.serverInitialized = true;
-        console.debug("MCP 服务器初始化完成");
+        if (sent && this.ws === socket) {
+          clearTimeout(this.initializationTimer);
+          this.serverInitialized = true;
+          console.debug("MCP 服务器初始化完成");
+        }
         break;
+      }
 
       case "notifications/initialized":
-        this.serverInitialized = true;
+        // 通知无需应答，也不能替代 initialize 请求和响应。
         break;
 
       case "tools/list": {
-        const toolsList = this.getTools();
-        this.sendResponse(message.id, { tools: toolsList });
-        console.debug(`MCP 工具列表已发送 (${toolsList.length}个工具)`);
+        const tools = this.getTools();
+        if (
+          await this.sendFrame(socket, {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { tools },
+          })
+        ) {
+          console.debug(`MCP 工具列表已发送 (${tools.length}个工具)`);
+        }
         break;
       }
 
-      case "tools/call": {
-        this.handleToolCall(message).catch((error) => {
-          console.error("处理工具调用时发生未捕获错误:", error);
-        });
+      case "tools/call":
+        await withToolCallId(() => this.handleToolCall(message, socket));
         break;
-      }
 
       case "ping":
-        this.sendResponse(message.id, {});
-        // console.debug("回应 MCP ping 消息");
+        await this.sendFrame(socket, {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {},
+        });
         break;
 
       default:
-        console.warn(`未知的 MCP 请求: ${message.method}`);
+        console.warn("未知的 MCP 请求");
     }
   }
 
-  /**
-   * 发送响应消息
-   */
-  private sendResponse(
-    id: number | string,
-    result: unknown,
-    maxBytes?: number
-  ): void {
-    // console.debug(
-    //   `尝试发送响应: id=${id}, isConnected=${this.connectionStatus}, wsReadyState=${this.ws?.readyState}`
-    // );
-
-    if (this.connectionStatus && this.ws?.readyState === WebSocket.OPEN) {
-      const response: ExtendedMCPMessage = {
-        jsonrpc: "2.0",
-        id,
-        result,
-      };
-      if (maxBytes && Buffer.byteLength(JSON.stringify(response)) > maxBytes) {
-        response.result = {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "记忆响应超过传输上限，未完整送达。请重新读取；写入重试须保持原 requestId，不要重复新建。",
-            },
-          ],
-        };
-      }
-
-      try {
-        this.ws.send(JSON.stringify(response));
-        console.debug("响应已发送", {
-          id,
-          responseSize: JSON.stringify(response).length,
-        });
-      } catch (error) {
-        console.error("发送响应失败", {
-          id,
-          error,
-        });
-      }
-    } else {
+  /** 所有回包只写入原请求的连接。发送回调只代表本地写出，不代表对端已读取。 */
+  private async sendFrame(
+    socket: WebSocket | null,
+    response: ExtendedMCPMessage
+  ): Promise<boolean> {
+    const callId = getToolCallId();
+    if (socket !== this.ws) {
+      console.warn("丢弃旧连接响应", { callId });
+      return false;
+    }
+    if (!this.connectionStatus || socket?.readyState !== WebSocket.OPEN) {
       console.error("无法发送响应", {
-        id,
+        callId,
         isConnected: this.connectionStatus,
-        wsReadyState: this.ws?.readyState,
+        wsReadyState: socket?.readyState,
       });
+      return false;
+    }
+    try {
+      const data = JSON.stringify(response);
+      await new Promise<void>((resolve, reject) => {
+        socket.send(data, (error) => (error ? reject(error) : resolve()));
+      });
+      console.debug("响应已写出", {
+        callId,
+        responseSize: Buffer.byteLength(data),
+      });
+      return true;
+    } catch {
+      console.error("发送响应失败", { callId });
+      return false;
     }
   }
 
@@ -469,39 +560,46 @@ export class Endpoint {
     return this.connectionStatus;
   }
 
+  public isInitialized(): boolean {
+    return this.serverInitialized;
+  }
+
   /**
    * 主动断开小智连接
    */
   public async disconnect(): Promise<void> {
     console.info("主动断开小智连接");
-
-    // 清理 MCP 适配器
-    await this.mcpAdapter.cleanup();
+    this.lifecycle++;
 
     // 清理 WebSocket 连接
     this.cleanupConnection();
+    await this.mcpAdapter.cleanup();
   }
 
   /**
    * 重连小智接入点
    */
-  public async reconnect(): Promise<void> {
+  public async reconnect(delay = this.reconnectDelay): Promise<void> {
     console.info(`重连小智接入点: ${sliceEndpoint(this.endpointUrl)}`);
 
-    // 先断开连接
-    await this.disconnect();
-
-    // 等待可配置的时间确保连接完全断开
-    await new Promise((resolve) => setTimeout(resolve, this.reconnectDelay));
-
-    // 重新连接
+    // 此后的主动停用或其他连接操作会使本次重连失效。
+    const disconnecting = this.disconnect();
+    const lifecycle = this.lifecycle;
+    await disconnecting;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (lifecycle !== this.lifecycle)
+      throw new EndpointConnectionCancelledError();
     await this.connect();
   }
 
   /**
    * 处理工具调用请求
    */
-  private async handleToolCall(request: MCPMessage): Promise<void> {
+  private async handleToolCall(
+    request: MCPMessage,
+    socket = this.ws
+  ): Promise<void> {
+    const callId = getToolCallId();
     if (request.id === undefined || request.id === null) {
       throw new ToolCallErrorClass(
         ToolCallErrorCodeEnum.INVALID_PARAMS,
@@ -516,7 +614,8 @@ export class Endpoint {
     );
     // 为 768 字节工具结果及 JSON-RPC 外层保留空间，不截断请求 ID。
     if (memoryCall && Buffer.byteLength(JSON.stringify(requestId)) > 128) {
-      this.ws?.close(1009, "Memory request ID exceeds 128 encoded bytes");
+      console.warn("工具请求编号过长", { callId });
+      socket?.close(1009, "Memory request ID exceeds 128 encoded bytes");
       return;
     }
 
@@ -524,7 +623,7 @@ export class Endpoint {
       const params = validateToolCallParams(request.params);
 
       console.info("开始处理工具调用", {
-        requestId,
+        callId,
         toolName: params.name,
         hasArguments: !!params.arguments,
       });
@@ -535,24 +634,49 @@ export class Endpoint {
         this.toolCallTimeout
       );
 
-      this.sendResponse(
-        requestId,
-        {
+      const response = {
+        jsonrpc: "2.0" as const,
+        id: requestId,
+        result: {
           content: result.content || [
             { type: "text", text: JSON.stringify(result) },
           ],
-          isError: result.isError || false,
+          isError: !!result.isError,
         },
-        memoryCall ? 1024 : undefined
-      );
-
-      console.info("工具调用成功", {
-        requestId,
+      };
+      const oversized =
+        memoryCall && Buffer.byteLength(JSON.stringify(response)) > 1024;
+      if (oversized) {
+        response.result = {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "记忆响应超过传输上限，未完整送达。请重新读取；写入重试须保持原 requestId，不要重复新建。",
+            },
+          ],
+        };
+      }
+      const sent = await this.sendFrame(socket, response);
+      const summary = {
+        callId,
         toolName: params.name,
         duration: `${Date.now() - startTime}ms`,
-      });
+        sent,
+      };
+      if (response.result.isError) {
+        console.error("工具调用失败", {
+          ...summary,
+          reason: oversized ? "响应超限" : "工具返回错误",
+        });
+      } else if (sent) {
+        console.info("工具调用成功", summary);
+      } else {
+        console.warn("工具结果未发送", summary);
+      }
     } catch (error) {
-      this.handleToolCallError(
+      await this.handleToolCallError(
+        socket,
         error,
         requestId,
         Date.now() - startTime,
@@ -613,12 +737,13 @@ export class Endpoint {
   /**
    * 处理工具调用错误
    */
-  private handleToolCallError(
+  private async handleToolCallError(
+    socket: WebSocket | null,
     error: unknown,
-    requestId: string | number | undefined,
+    requestId: string | number,
     duration: number,
     maxBytes?: number
-  ): void {
+  ): Promise<void> {
     let errorResponse: {
       code: number;
       message: string;
@@ -652,48 +777,16 @@ export class Endpoint {
           "记忆工具调用未完成，请检查参数或服务状态；写入重试须保持原 requestId。",
       };
     }
-    this.sendErrorResponse(requestId, errorResponse);
-
-    console.error("工具调用失败", {
-      requestId,
-      duration: `${duration}ms`,
+    const sent = await this.sendFrame(socket, {
+      jsonrpc: "2.0",
+      id: requestId,
       error: errorResponse,
     });
-  }
-
-  /**
-   * 发送错误响应
-   */
-  private sendErrorResponse(
-    id: string | number | undefined,
-    error: { code: number; message: string; data?: unknown }
-  ): void {
-    if (this.connectionStatus && this.ws?.readyState === WebSocket.OPEN) {
-      const response = {
-        jsonrpc: "2.0",
-        id,
-        error,
-      };
-      try {
-        this.ws.send(JSON.stringify(response));
-        console.debug("已发送错误响应:", response);
-      } catch (sendError) {
-        // 发送错误响应失败，记录日志但不抛出异常
-        console.error("发送错误响应失败:", {
-          id,
-          errorResponse: error,
-          sendError:
-            sendError instanceof Error
-              ? { message: sendError.message, stack: sendError.stack }
-              : sendError,
-        });
-      }
-    } else {
-      console.error("无法发送错误响应", {
-        id,
-        isConnected: this.connectionStatus,
-        wsReadyState: this.ws?.readyState,
-      });
-    }
+    console.error("工具调用失败", {
+      callId: getToolCallId(),
+      duration: `${duration}ms`,
+      code: errorResponse.code,
+      sent,
+    });
   }
 }

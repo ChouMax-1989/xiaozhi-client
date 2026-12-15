@@ -300,8 +300,8 @@ export class EventBus extends EventEmitter {
    * 设置错误处理
    */
   private setupErrorHandling(): void {
-    this.on("error", (error) => {
-      this.logger.error("EventBus 内部错误:", error);
+    this.on("error", () => {
+      this.logger.error("EventBus 内部错误");
     });
 
     // 监听器数量警告
@@ -324,12 +324,13 @@ export class EventBus extends EventEmitter {
   ): boolean {
     try {
       this.updateEventStats(eventName as string);
-      this.logger.debug(`发射事件: ${eventName}`, data);
+      // 载荷和监听器异常可能包含接入点令牌或工具正文，仅记录事件类型。
+      this.logger.debug(`发射事件: ${eventName}`);
 
       // 使用原始emit方法，保持EventEmitter的所有特性
       return super.emit(eventName, data);
     } catch (error) {
-      this.logger.error(`发射事件失败: ${eventName}`, error);
+      this.logger.error(`发射事件失败: ${eventName}`);
       // 将监听器错误发射到error事件
       if (error instanceof Error) {
         this.emit("error", error);

@@ -4,9 +4,11 @@
  * 专注于实例管理、工具聚合和路由调用
  */
 
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   MEMORY_LOG_REDACTION,
+  getToolCallId,
   isMemoryToolName,
   redactToolLogValue,
 } from "@/mcp-core";
@@ -38,6 +40,7 @@ import {
   isMemorySearch,
   loggedAutoExtract,
   loggedChatStart,
+  memoryDiagnostic,
 } from "./memory-search-log.js";
 import { MCPMessageHandler } from "./message.js";
 
@@ -734,7 +737,7 @@ export class MCPServiceManager extends EventEmitter {
           options
         );
         logger.info(
-          `[MCPManager] CustomMCP 工具 ${target.customTool!.name} 调用成功`
+          `[MCPManager] CustomMCP 工具 ${target.customTool!.name} 已返回`
         );
         return result as ToolCallResult;
       }
@@ -758,14 +761,19 @@ export class MCPServiceManager extends EventEmitter {
           target.toolInfo!.originalName,
           arguments_ || {}
         )) as ToolCallResult;
-        logger.debug("[MCPManager] 工具调用成功", {
-          toolName: target.toolName,
-          result: redactToolLogValue(
-            result,
-            isMemoryToolName(target.toolName) ||
-              isMemoryToolName(target.originalName)
-          ),
-        });
+        logger.debug(
+          result.isError
+            ? "[MCPManager] 工具返回错误"
+            : "[MCPManager] 工具调用成功",
+          {
+            toolName: target.toolName,
+            result: redactToolLogValue(
+              result,
+              isMemoryToolName(target.toolName) ||
+                isMemoryToolName(target.originalName)
+            ),
+          }
+        );
         return result;
       }
     }
@@ -804,6 +812,13 @@ export class MCPServiceManager extends EventEmitter {
       isMemoryToolName(target.toolName) ||
       isMemoryToolName(target.originalName);
     const memorySearch = isMemorySearch(target.originalName);
+    const endpointCallId = getToolCallId();
+    const context = sensitive
+      ? {
+          callId: endpointCallId ?? randomUUID(),
+          viaEndpoint: endpointCallId !== undefined,
+        }
+      : {};
     const loggedArguments = sensitive
       ? {
           redacted: MEMORY_LOG_REDACTION,
@@ -815,8 +830,18 @@ export class MCPServiceManager extends EventEmitter {
       // 执行工具调用
       const result = await this.executeToolCall(target, arguments_, options);
 
-      // 记录成功的工具调用
+      // 传输成功也可能收到工具拒绝。明细和统计都以工具回执为准。
+      const diagnostic = sensitive
+        ? memoryDiagnostic(target.originalName, result)
+        : undefined;
+      if (sensitive)
+        logger.info(
+          { ...context, diagnostic, success: result.isError !== true },
+          "记忆工具回执"
+        );
       this.toolCallLogger.recordToolCall({
+        ...context,
+        ...(diagnostic && { diagnostic }),
         toolName: target.originalName,
         serverName: target.logServerName,
         arguments: loggedArguments,
@@ -837,6 +862,8 @@ export class MCPServiceManager extends EventEmitter {
     } catch (error) {
       // 记录失败的工具调用
       this.toolCallLogger.recordToolCall({
+        ...context,
+        ...(sensitive && { diagnostic: "CALL_FAILED" as const }),
         toolName: target.originalName,
         serverName: target.logServerName,
         arguments: loggedArguments,
@@ -1084,7 +1111,7 @@ export class MCPServiceManager extends EventEmitter {
 
     try {
       const result = await service.callTool(originalName, arguments_ || {});
-      logger.debug(`[MCPManager] MCP 同步工具 ${toolName} 调用成功`);
+      logger.debug(`[MCPManager] MCP 同步工具 ${toolName} 已返回`);
       return result as ToolCallResult;
     } catch (error) {
       logger.error(`[MCPManager] MCP 同步工具 ${toolName} 调用失败`, {

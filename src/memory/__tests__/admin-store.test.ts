@@ -84,6 +84,80 @@ describe("本机记忆管理查询与审计", () => {
     };
   }
 
+  it("仅确认指定人物的一条模型候选，原话、时间和历史版本不变，支持撤销", async () => {
+    const receipt = store.recordTurn({
+      requestId: randomUUID(),
+      conversationId: "家庭",
+      role: "user",
+      content: "我希望卧室夜间保持26度。",
+    });
+    const message = store.getSource(receipt.sourceId)!;
+    const candidate = store.submit(proposal(message)).memory;
+    expect(candidate.status).toBe("candidate");
+    const input = {
+      action: "confirm" as const,
+      id: candidate.id,
+      revision: 1,
+      person: " 妈妈 ",
+    };
+    for (const person of ["  ", "A\nB", "人".repeat(101)]) {
+      expect(
+        await executeAdminRequest(store, { ...input, person }, options)
+      ).toMatchObject({ success: false });
+    }
+    expect(await executeAdminRequest(store, input, options)).toEqual({
+      success: true,
+      data: { id: candidate.id, revision: 2, status: "active" },
+    });
+    expect(await executeAdminRequest(store, input, options)).toMatchObject({
+      success: false,
+    });
+    expect(store.searchMemories({ query: "妈妈" })).toMatchObject([
+      {
+        id: candidate.id,
+        subject: { kind: "related_person", label: "妈妈" },
+        confirmedAt: expect.any(String),
+        observedAt: null,
+        scope: candidate.scope,
+        sources: candidate.sources,
+      },
+    ]);
+    expect(store.searchMemories({ query: "妹妹" })).toHaveLength(0);
+    expect(store.getSource(receipt.sourceId)).toEqual(message);
+    const op = store.listAdminOperations()[0];
+    expect(op).toMatchObject({ kind: "confirm", canUndo: true });
+    store.undo(op.id);
+    expect(store.getMemory(candidate.id)).toEqual({
+      ...candidate,
+      revision: 3,
+    });
+    expect(store.searchMemories()).toHaveLength(0);
+  });
+
+  it("确认时校验归属、已生效记忆、来源和有效期", () => {
+    const create = (chatId: string, overrides: Partial<MemoryProposal> = {}) =>
+      store.submit(proposal(source({ chatId, createdAt: null }), overrides))
+        .memory.id;
+    store.confirmCandidate(create("甲"), 1, "妈妈");
+    const other = create("乙");
+    expect(() => store.confirmCandidate(other, 1, "妈妈")).toThrow("相同字段");
+    store.confirmCandidate(other, 1, "妹妹");
+    expect(store.searchMemories()).toHaveLength(2);
+    const assistant = store.submit(
+      proposal(source({ role: "assistant" }), {
+        assertion: "assistant_suggestion",
+      })
+    ).memory;
+    expect(() => store.confirmCandidate(assistant.id, 1, "妈妈")).toThrow(
+      "用户原话"
+    );
+    const future = create("丙", { validFrom: "2027-01-01T00:00:00Z" });
+    expect(() => store.confirmCandidate(future, 1, "家人")).toThrow("尚未生效");
+    const stale = create("丁");
+    store.retire(stale, 1, "不再使用");
+    expect(() => store.confirmCandidate(stale, 2, "家人")).toThrow("已改变");
+  });
+
   it("管理开关通过绑定检查写入并在状态中读取", async () => {
     expect(
       await executeAdminRequest(store, { action: "status" }, options)

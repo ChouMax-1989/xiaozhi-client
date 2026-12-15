@@ -18,17 +18,23 @@
  * ```
  */
 
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import {
+  type Server as HttpsServer,
+  createServer as createHttpsServer,
+} from "node:https";
 import type { ServerType } from "@hono/node-server";
-import { serve } from "@hono/node-server";
+import { getRequestListener, serve } from "@hono/node-server";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import type WebSocket from "ws";
 import { normalizeServiceConfig } from "../config/index.js";
 import { configManager } from "../config/index.js";
-import type { MCPServerConfig } from "../config/index.js";
+import type { ConnectionConfig, MCPServerConfig } from "../config/index.js";
 import { EndpointManager } from "../endpoint/index.js";
 import type { SimpleConnectionStatus } from "../endpoint/index.js";
 import {
@@ -127,6 +133,7 @@ interface XiaozhiConnectionStatusResponse {
 export class WebServer {
   private app: Hono<AppContext>;
   private httpServer: ServerType | null = null;
+  private httpsServer: HttpsServer | null = null;
   private wss: WebSocketServer | null = null;
   private logger: Logger;
   private port: number;
@@ -262,7 +269,10 @@ export class WebServer {
       }));
 
       // 6. 初始化小智接入点连接
-      await this.initializeXiaozhiConnection(config.mcpEndpoint);
+      await this.initializeXiaozhiConnection(
+        config.mcpEndpoint,
+        config.connection
+      );
 
       this.logger.debug("所有连接初始化完成");
     } catch (error) {
@@ -290,6 +300,7 @@ export class WebServer {
    */
   private async loadConfiguration(): Promise<{
     mcpEndpoint: string | string[];
+    connection?: ConnectionConfig;
     mcpServers: Record<string, MCPServerConfig>;
     webUIPort: number;
   }> {
@@ -305,6 +316,7 @@ export class WebServer {
 
     return {
       mcpEndpoint: config.mcpEndpoint,
+      connection: config.connection,
       mcpServers: config.mcpServers,
       webUIPort: config.webUI?.port ?? HTTP_SERVER_CONFIG.DEFAULT_PORT,
     };
@@ -334,7 +346,8 @@ export class WebServer {
    * 初始化小智接入点连接（使用新 API）
    */
   private async initializeXiaozhiConnection(
-    mcpEndpoint: string | string[]
+    mcpEndpoint: string | string[],
+    connection?: ConnectionConfig
   ): Promise<void> {
     // 处理多端点配置
     const endpoints = Array.isArray(mcpEndpoint) ? mcpEndpoint : [mcpEndpoint];
@@ -351,6 +364,8 @@ export class WebServer {
       // 创建连接管理器实例（总是创建）
       if (!this.endpointManager) {
         this.endpointManager = new EndpointManager({
+          heartbeatInterval: connection?.heartbeatInterval,
+          heartbeatTimeout: connection?.heartbeatTimeout,
           defaultReconnectDelay: 2000,
         });
         // ✅ 传入 mcpServiceManager 实例
@@ -939,13 +954,46 @@ export class WebServer {
     if (!this.httpServer) {
       throw new Error("HTTP server 未初始化");
     }
-    this.wss = new WebSocketServer({
+    const wss: WebSocketServer = new WebSocketServer({
       server: this.httpServer as Server<
         typeof IncomingMessage,
         typeof ServerResponse
       >,
     });
+    this.wss = wss;
     this.setupWebSocket();
+    const tlsPort = process.env.XIAOZHI_HTTPS_PORT;
+    if (tlsPort) {
+      const port = Number(tlsPort);
+      if (
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535 ||
+        port === this.port
+      )
+        throw new Error("HTTPS 端口无效或与 HTTP 端口相同");
+      // 仅在明确启用的容器中加载独立的只读证书，HTTP 继续用于本机健康检查。
+      const tls = createHttpsServer(
+        {
+          cert: readFileSync(
+            process.env.XIAOZHI_HTTPS_CERT || "/run/xiaozhi-tls/server.crt"
+          ),
+          key: readFileSync(
+            process.env.XIAOZHI_HTTPS_KEY || "/run/xiaozhi-tls/server.key"
+          ),
+        },
+        getRequestListener(this.app.fetch)
+      );
+      this.httpsServer = tls;
+      tls.on("upgrade", (req, socket, head) => {
+        wss.handleUpgrade(req, socket, head, (client) =>
+          wss.emit("connection", client, req)
+        );
+      });
+      tls.listen(port, HTTP_SERVER_CONFIG.DEFAULT_BIND_ADDRESS);
+      await once(tls, "listening");
+      this.logger.info(`HTTPS 服务已启动，端口 ${port}`);
+    }
 
     this.logger.info(
       `Web server listening on http://${HTTP_SERVER_CONFIG.DEFAULT_BIND_ADDRESS}:${this.port}`
@@ -954,6 +1002,9 @@ export class WebServer {
   }
 
   public stop(): Promise<void> {
+    this.httpsServer?.close();
+    this.httpsServer?.closeAllConnections();
+    this.httpsServer = null;
     this.memoryApiHandler.close();
     return new Promise((resolve) => {
       let resolved = false;

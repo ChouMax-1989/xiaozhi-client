@@ -76,7 +76,7 @@ export class StatusService {
    */
   updateClientInfo(info: Partial<ClientInfo>, source = "unknown"): void {
     try {
-      const oldStatus = { ...this.clientInfo };
+      const oldStatus = this.clientInfo.status;
       this.clientInfo = { ...this.clientInfo, ...info };
 
       if (info.lastHeartbeat) {
@@ -90,7 +90,7 @@ export class StatusService {
 
       this.logger.debug(`客户端状态更新，来源: ${source}`, {
         old: oldStatus,
-        new: this.clientInfo,
+        new: this.clientInfo.status,
       });
 
       // 发射状态更新事件
@@ -99,7 +99,7 @@ export class StatusService {
         source,
       });
     } catch (error) {
-      this.logger.error("更新客户端状态失败:", error);
+      this.logger.error("更新客户端状态失败");
       this.eventBus.emitEvent("status:error", {
         error: error instanceof Error ? error : new Error(String(error)),
         operation: "updateClientInfo",

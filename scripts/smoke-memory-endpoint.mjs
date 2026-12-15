@@ -4,13 +4,13 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createHttpsServer } from "node:https";
+import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { readMemoryResult } from "./memory-smoke-helpers.mjs";
 
 // 假云只监听回环地址；真实 WebServer、聚合器、stdio 和 SQLite，不读用户配置。
@@ -104,6 +104,10 @@ try {
   reservation.listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const port = reservation.address().port;
+  const tlsReservation = createNetServer().listen(0, "127.0.0.1");
+  await once(tlsReservation, "listening");
+  const httpsPort = tlsReservation.address().port;
+  await new Promise(done => tlsReservation.close(done));
   await new Promise((done) => reservation.close(done));
   const configPath = join(directory, "xiaozhi.config.json");
   const memoryEnv = {
@@ -120,7 +124,7 @@ try {
   writeFileSync(archivePath, JSON.stringify({ messages: [{ id: "archive-source", chatId: "archive-chat", role: "user", content: archiveText, createdAt: new Date(Date.now() - 60_000).toISOString(), raw: { synthetic: true } }] }));
   const imported = spawnSync(process.execPath, ["--experimental-sqlite", join(root, "dist/memory/cli.js"), "import", archivePath], { env: { ...process.env, ...memoryEnv }, encoding: "utf8" });
   assert.equal(imported.status, 0);
-  child = spawn(process.execPath, [join(root, "dist/backend/WebServerLauncher.js")], { cwd: root, env: { ...process.env, XIAOZHI_CONFIG_DIR: directory, NODE_EXTRA_CA_CERTS: cert }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  child = spawn(process.execPath, [join(root, "dist/backend/WebServerLauncher.js")], { cwd: root, env: { ...process.env, XIAOZHI_CONFIG_DIR: directory, NODE_EXTRA_CA_CERTS: cert, XIAOZHI_HTTPS_PORT:String(httpsPort), XIAOZHI_HTTPS_CERT:cert, XIAOZHI_HTTPS_KEY:key }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   child.stdout.on("data", (chunk) => { diagnostics += chunk; });
   child.stderr.on("data", (chunk) => { diagnostics += chunk; });
   const peer = await until(() => peers[0], "真实应用连接回环 WSS");
@@ -132,6 +136,20 @@ try {
   assert.ok(names.includes("memory__memory_read_result"));
   sizes.tools_list = Buffer.byteLength(JSON.stringify(listed));
   const api = `http://127.0.0.1:${port}`;
+  const secureApi = `https://127.0.0.1:${httpsPort}`;
+  const ca=readFileSync(cert);
+  const readSecure = (origin) => new Promise((resolve,reject)=>{
+    httpsGet(secureApi+"/api/memory/entries", { ca, headers:{ origin } }, response=>{
+      response.resume();
+      resolve(response.statusCode);
+    }).on("error",reject);
+  });
+  await until(async()=> (await readSecure(secureApi).catch(()=>0))===200,"HTTPS 同源访问");
+  assert.equal(await readSecure(api),403);
+  const probe=new WebSocket(`wss://127.0.0.1:${httpsPort}/web-test`,{ca});
+  const closed=once(probe,"close");
+  await once(probe,"open");
+  assert.equal((await closed)[0],1000,"HTTPS 复用现有 WebSocket 路由");
   async function setAutoExtract(enabled) {
     const response = await fetch(`${api}/api/memory/auto-extract`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled }) });
     assert.equal(response.status, 200);
@@ -167,6 +185,7 @@ try {
   const record = { requestId: "endpoint-smoke-turn-1", conversationId: "synthetic-chat", role: "user", content: '  中文😀 e\u0301 "引号" \\ \n\t尾\r\n'.repeat(270) };
   assert.ok(record.content.length <= 8000);
   const receipt = await invoke(peer, "memory_record_turn", record);
+  assert.match(receipt.next, /memory_read_source.*memory_submit.*memory_finish_sources/u);
   assert.equal((await invoke(peer, "memory_record_turn", record)).duplicate, true);
   const assistantText = '助手的合成最终回复😀\n保留 "引号" 与 \\ 路径。';
   const toolText = '{"synthetic":true,"value":"工具原始结果😀"}\n';
@@ -176,6 +195,13 @@ try {
   assert.equal(conflict.result.isError, true);
   const malformed = await call(peer, "memory_record_turn", { ...record, ...Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`unexpected_${i}`, "坏参数".repeat(20)])) });
   assert.ok(malformed.error || malformed.result?.isError, "非法参数必须被拒绝");
+  const logs = readFileSync(join(directory, "tool-calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  for (const diagnostic of ["RECORDED", "DUPLICATE", "REQUEST_ID_CONFLICT", "INVALID_ARGUMENTS"]) {
+    const entry = logs.find(row => row.diagnostic === diagnostic);
+    assert.ok(entry?.viaEndpoint && entry.callId, `缺少端点调用诊断 ${diagnostic}`);
+    assert.equal(entry.success, ["RECORDED", "DUPLICATE"].includes(diagnostic));
+  }
+  assert.ok(!JSON.stringify(logs).includes("冲突合成文本"));
   assert.equal((await invoke(peer, "memory_status")).messages, 4);
   const expectedContents = [archiveText, record.content, assistantText, toolText];
   const sourceRows = [];
@@ -217,6 +243,26 @@ try {
   assert.ok(receipt.receiptId);
   assert.deepEqual((await invoke(peer, "memory_status")).bulkExtract, { active: false, total: 1, remaining: 0 });
   assert.equal((await opening()).autoExtract, undefined);
+  // 只走 MCP 时由人核对归属，验证管理端确认、端点检索、撤销与来源版本。
+  const modelCandidate = await invoke(peer, "memory_submit", {
+    ...proposal, requestId: "model-candidate-1", facet: "测试偏好", value: "保留引号",
+    sources: [{ messageId: receipt.sourceId, revision: 1, quote: "引号" }],
+  });
+  assert.equal(modelCandidate.memory.status, "candidate");
+  const confirmUrl = `${api}/api/memory/entries/${modelCandidate.memory.id}/confirm`;
+  const confirm = await fetch(confirmUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision: 1, person: "测试家人" }) });
+  const confirmed = await confirm.json();
+  assert.equal(confirmed.data?.status, "active", JSON.stringify(confirmed));
+  const recall = () => invoke(peer, "memory_search", { query: "测试家人 保留引号" });
+  const hit = (await recall()).memories[0];
+  assert.equal(hit.revision, 2);
+  assert.equal(hit.sources[0].origin, "model_reported");
+  assert.equal(hit.observedAt, null);
+  const operations = await (await fetch(`${api}/api/memory/operations`)).json();
+  const op = operations.data.find(entry => entry.kind === "confirm" && entry.canUndo);
+  const undo = await fetch(`${api}/api/memory/operations/${op.id}/undo`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  assert.equal(undo.status, 200);
+  assert.equal((await recall()).memories.length, 0);
   async function toggle(action) {
     const response = await fetch(`${api}/api/tools/mcp/manage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, serverName: "memory", toolName: "memory_record_turn" }) });
     assert.equal(response.status, 200);
@@ -236,15 +282,14 @@ try {
   assert.equal((await value(second, pending)).content, archiveText.slice(0, 6000));
   assert.equal((await invoke(second, "memory_record_turn", record)).duplicate, true);
   assert.equal((await invoke(second, "memory_status")).messages, 4);
-  const invalidated = await call(second, "memory_read_source", { messageId: source.sourceId, revision: source.revision });
-  const oldPage = JSON.parse(invalidated.result.content[0].text);
+  const interrupted = await call(second, "memory_read_source", { messageId: source.sourceId, revision: source.revision });
+  assert.ok(JSON.parse(interrupted.result.content[0].text).segmented);
   await invoke(second, "memory_status");
-  assert.equal((await call(second, "memory_read_result", { cursor: oldPage.cursor, offset: oldPage.nextOffset })).result.isError, true);
-  const recovered = await invoke(second, "memory_read_source", { messageId: source.sourceId, revision: source.revision });
+  const recovered = await value(second, interrupted);
   assert.equal(recovered.content, archiveText.slice(0, recovered.content.length));
   assert.ok(!diagnostics.includes(record.content), "应用日志不能包含原话");
   assert.ok(!diagnostics.includes(endpoint), "应用日志不能包含完整接入点凭据");
-  process.stdout.write(JSON.stringify({ passed: true, checks: ["WSS证书校验与11工具发现", "全部工具结果逐帧不超1024字节", "双层分页/逐字重建/长度与SHA256校验", "重复片段/写入幂等/冲突/超长非法参数", "提炼提交/分类检索/概要/候选/完成标记", "停用隐藏与直接调用拒绝", "断线中途续读/失效后重读"], responseBytes: sizes, responseCounts, originals: { archivedUtf16: archiveText.length, archivedSha256: digest(archiveText), recordedUtf16: record.content.length, recordedSha256: digest(record.content) }, note: "仅回环模拟云端，未连接官方或部署NAS；tools/list有独立token上限，不属于工具结果1024字节上限。" }, null, 2) + "\n");
+  process.stdout.write(JSON.stringify({ passed: true, checks: ["WSS证书校验与11工具发现", "全部工具结果逐帧不超1024字节", "双层分页/逐字重建/长度与SHA256校验", "重复片段/写入幂等/冲突/超长非法参数", "提炼提交/分类检索/概要/候选/完成标记", "停用隐藏与直接调用拒绝", "断线及查询交错续读/按人物确认与撤销/诊断脱敏"], responseBytes: sizes, responseCounts, originals: { archivedUtf16: archiveText.length, archivedSha256: digest(archiveText), recordedUtf16: record.content.length, recordedSha256: digest(record.content) }, note: "仅回环模拟云端，未连接官方或部署NAS；tools/list有独立token上限，不属于工具结果1024字节上限。" }, null, 2) + "\n");
 } finally {
   if (child?.pid) {
     if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });

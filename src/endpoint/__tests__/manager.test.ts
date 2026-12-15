@@ -28,13 +28,18 @@ vi.mock("../endpoint.js", () => ({
       this._initialized = false;
     }
 
-    async reconnect(): Promise<void> {
+    async reconnect(delay?: number): Promise<void> {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       this._connected = true;
       this._initialized = true;
     }
 
     isConnected(): boolean {
       return this._connected;
+    }
+
+    isInitialized(): boolean {
+      return this._initialized;
     }
   },
 }));

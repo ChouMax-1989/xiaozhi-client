@@ -9,6 +9,7 @@
  */
 
 import type {
+  ConnectionConfig,
   HTTPMCPServerConfig,
   LocalMCPServerConfig,
   MCPServerConfig,
@@ -78,6 +79,13 @@ export interface IMCPServiceManager {
 
   /** 清理资源 */
   cleanup(): Promise<void>;
+}
+
+/** 手动停止或替换了正在建立的连接，无需再自动重试该次尝试。 */
+export class EndpointConnectionCancelledError extends Error {
+  constructor() {
+    super("接入点连接已取消");
+  }
 }
 
 /**
@@ -180,10 +188,13 @@ export interface EndpointConfig {
   modelscopeApiKey?: string;
 }
 
-/**
- * EndpointManager 配置接口
- */
-export interface EndpointManagerConfig {
+export type EndpointHeartbeatOptions = Pick<
+  ConnectionConfig,
+  "heartbeatInterval" | "heartbeatTimeout"
+>;
+
+/** EndpointManager 配置接口 */
+export interface EndpointManagerConfig extends EndpointHeartbeatOptions {
   /** 可选：默认重连延迟（毫秒） */
   defaultReconnectDelay?: number;
 }

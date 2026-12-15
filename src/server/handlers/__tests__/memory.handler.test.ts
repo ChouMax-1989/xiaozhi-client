@@ -291,6 +291,44 @@ describe("记忆管理 HTTP 安全与契约", () => {
     expect(worker.run).not.toHaveBeenCalled();
   });
 
+  it("确认候选要求同源、明确的人物和准确版本，理由可选", async () => {
+    const send = (body: unknown, source = origin) =>
+      app.request(`${origin}/api/memory/entries/entry-123/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: source },
+        body: JSON.stringify(body),
+      });
+    const input = { revision: 3, person: "小林" };
+    expect((await send(input, "https://attacker.invalid")).status).toBe(403);
+    for (const invalid of [
+      { revision: 3 },
+      { ...input, revision: 0 },
+      { ...input, revision: "3" },
+      { ...input, person: "   " },
+      { ...input, person: "小\n林" },
+      { ...input, person: "人".repeat(101) },
+      { ...input, reason: " " },
+      { ...input, reason: "字".repeat(1001) },
+      { ...input, subject: { kind: "speaker" } },
+      { ...input, action: "retire" },
+    ]) {
+      expect((await send(invalid)).status).toBe(400);
+    }
+    expect(worker.run).not.toHaveBeenCalled();
+    const result = { id: "entry-123", revision: 4, status: "active" };
+    vi.mocked(worker.run).mockResolvedValue(result);
+    const response = await send({ ...input, person: "  小林 " });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, data: result });
+    const request = { action: "confirm", id: result.id, ...input };
+    expect(vi.mocked(worker.run).mock.calls[0]?.[0]).toEqual(request);
+    expect((await send({ ...input, reason: " 已核对原话 " })).status).toBe(200);
+    expect(vi.mocked(worker.run).mock.calls[1]?.[0]).toEqual({
+      ...request,
+      reason: "已核对原话",
+    });
+  });
+
   it("删除限定单条记忆与版本，拒绝跨源和额外字段", async () => {
     const url = `${origin}/api/memory/entries/entry-123`;
     const send = (body: unknown, headers = {}) =>

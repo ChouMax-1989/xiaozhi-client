@@ -49,17 +49,24 @@ const autoExtractSchema = z.object({ enabled: z.boolean() }).strict();
 const sourceSchema = z
   .object({ revision: queryInteger(Number.MAX_SAFE_INTEGER).optional() })
   .strict();
+const revisionSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const reasonSchema = z.string().trim().min(1).max(1000);
 const retireSchema = z
+  .object({ revision: revisionSchema, reason: reasonSchema })
+  .strict();
+const confirmSchema = z
   .object({
-    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    reason: z.string().trim().min(1).max(1000),
+    revision: revisionSchema,
+    person: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .refine((value) => !/\p{Cc}/u.test(value)),
+    reason: reasonSchema.optional(),
   })
   .strict();
-const deleteSchema = z
-  .object({
-    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  })
-  .strict();
+const deleteSchema = z.object({ revision: revisionSchema }).strict();
 
 /** 记忆接口独立于全站宽松 CORS；只比较真实请求地址和 Host，不信任转发头。 */
 export const memoryAdminMiddleware: MiddlewareHandler<AppContext> = async (
@@ -308,6 +315,16 @@ export class MemoryApiHandler {
       this.query(c, emptySchema);
       return this.service.execute({ action: "detail", id: this.id(c) });
     });
+  }
+
+  confirmEntry(c: Context<AppContext>): Promise<Response> {
+    return this.respond(c, async () =>
+      this.service.execute({
+        action: "confirm",
+        id: this.id(c),
+        ...(await this.body(c, confirmSchema)),
+      })
+    );
   }
 
   retireEntry(c: Context<AppContext>): Promise<Response> {

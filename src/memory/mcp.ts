@@ -10,6 +10,7 @@ import {
   MEMORY_SERVER_INSTRUCTIONS,
   TRUNCATED_SOURCE_WARNING,
 } from "./prompts.js";
+import { excerptStart, matchesTerms, searchTerms } from "./recall.js";
 import type { MemoryStore } from "./store.js";
 import {
   MemoryError,
@@ -23,6 +24,7 @@ import {
 const MAX_RESPONSE_CHARS = 32_000;
 const MAX_RESULT_BYTES = 768;
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOTS = 32;
 const SNAPSHOT_TTL_MS = 120_000;
 const identifierSchema = z.string().min(1).max(200);
 const emptySchema = z.object({}).strict();
@@ -40,6 +42,36 @@ export function safeMemoryError(error: unknown): string {
 function result(value: unknown, isError = false): CallToolResult {
   const text = JSON.stringify(value);
   return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
+}
+
+function failure(error: unknown): CallToolResult {
+  const code =
+    error instanceof MemoryError
+      ? error.code
+      : error instanceof z.ZodError
+        ? "INVALID_ARGUMENTS"
+        : "INTERNAL_ERROR";
+  return result({ code, error: safeMemoryError(error) }, true);
+}
+
+function invalidInput(text: string) {
+  let hint = "参数格式无效，请检查工具字段、长度和来源版本。";
+  if (
+    text.startsWith(
+      "Input validation error: Invalid arguments for tool memory_record_turn:"
+    )
+  ) {
+    hint =
+      "归档参数无效。仅传 requestId（8–128）、conversationId（1–128）、role（user/assistant/tool）、content（1–8000 个 UTF-16 单元）。可附 conversationTitle（1–100），仅助手可附 assistantStage（draft/final/unknown）。长文分段，每段换 requestId。";
+  } else if (
+    text.startsWith(
+      "Input validation error: Invalid arguments for tool memory_read_result:"
+    )
+  ) {
+    hint =
+      "续读参数无效。请传上次返回的 cursor 和 offset:nextOffset，nextOffset 为 null 时已读完。";
+  }
+  return result({ code: "INVALID_ARGUMENTS", error: hint }, true);
 }
 
 function prefix(text: string, length: number): string {
@@ -74,6 +106,45 @@ function memoryView(store: MemoryStore, memory: MemoryRecord) {
     })),
     sourceCount: memory.sources.length,
     omittedSources: 0,
+  };
+}
+
+function searchSourceClues(
+  store: MemoryStore,
+  query: string,
+  limit: number,
+  sourcePage: number
+) {
+  const page = store.listMessages({
+    query,
+    page: sourcePage,
+    pageSize: Math.min(limit, 3),
+    recallOnly: true,
+  });
+  const [term] = searchTerms(query);
+  const items = page.items.map((source) => {
+    const start = excerptStart(source.content, term);
+    const excerpt = prefix(source.content.slice(start), 256);
+    return {
+      messageId: source.sourceId,
+      revision: source.revision,
+      chatId: source.chatId,
+      scope: store.scopeForChat(source.chatId),
+      role: source.role,
+      origin: source.origin,
+      ...(source.assistantStage
+        ? { assistantStage: source.assistantStage }
+        : {}),
+      createdAt: source.createdAt,
+      ...(source.recordedAt ? { recordedAt: source.recordedAt } : {}),
+      excerpt,
+      excerptOffset: start,
+      truncated: start > 0 || excerpt.length < source.content.length,
+    };
+  });
+  return {
+    items,
+    nextPage: page.total > sourcePage * page.pageSize ? sourcePage + 1 : null,
   };
 }
 
@@ -264,20 +335,22 @@ export function createMemoryServer(
         message.result &&
         typeof message.result === "object"
       ) {
-        const value = message.result as Record<string, unknown>;
+        const value = message.result as CallToolResult;
+        const first = value.content?.[0];
+        const text =
+          first?.type === "text"
+            ? first.text.replace(/^MCP error -?\d+: /u, "")
+            : "";
         if (
           value.isError === true &&
           (Buffer.byteLength(JSON.stringify(value), "utf8") >
             MAX_RESULT_BYTES ||
-            JSON.stringify(value).includes("Input validation error:"))
+            text.startsWith("Input validation error:"))
         ) {
           return send(
             {
               ...message,
-              result: result(
-                { error: "参数格式无效，请检查工具字段和长度。" },
-                true
-              ),
+              result: invalidInput(text),
             },
             options
           );
@@ -287,30 +360,51 @@ export function createMemoryServer(
     };
     await connect(transport);
   };
-  let snapshot:
-    | {
-        cursor: string;
-        text: string;
-        hash: string;
-        version: number;
-        expires: number;
-        opening: boolean;
-        offsets: Map<number, number>;
-      }
-    | undefined;
-  const segment = (offset: number): CallToolResult => {
-    if (
-      !snapshot ||
-      Date.now() > snapshot.expires ||
-      snapshot.version !== store.dataVersion() ||
-      !snapshot.offsets.has(offset)
-    ) {
-      snapshot = undefined;
+  interface Snapshot {
+    cursor: string;
+    text: string;
+    bytes: number;
+    hash: string;
+    version: ReturnType<MemoryStore["dataVersion"]>;
+    expires: number;
+    opening: boolean;
+    offsets: Map<number, number>;
+  }
+  // 按最近续读顺序淘汰，限制所有快照的总字节数及游标数量。
+  const snapshots = new Map<string, Snapshot>();
+  const prune = (version: Snapshot["version"], incoming = 0) => {
+    let bytes = incoming;
+    for (const [cursor, snapshot] of snapshots) {
+      if (
+        snapshot.version.external !== version.external ||
+        snapshot.version.local !== version.local ||
+        Date.now() >= snapshot.expires
+      )
+        snapshots.delete(cursor);
+      else bytes += snapshot.bytes;
+    }
+    if (!incoming) return;
+    for (const [cursor, snapshot] of snapshots) {
+      if (snapshots.size < MAX_SNAPSHOTS && bytes <= MAX_SNAPSHOT_BYTES) break;
+      bytes -= snapshot.bytes;
+      snapshots.delete(cursor);
+    }
+  };
+  const segment = (cursor: string, offset: number): CallToolResult => {
+    prune(store.dataVersion());
+    const current = snapshots.get(cursor);
+    if (!current) {
       throw new MemoryError(
-        "续读结果已失效或位置无效，请重新调用原工具；写入重试保持原 requestId 和参数。"
+        "续读结果已失效，请重新调用原工具。写入重试保持原 requestId 和参数。",
+        "CURSOR_EXPIRED"
       );
     }
-    const current = snapshot;
+    if (!current.offsets.has(offset)) {
+      throw new MemoryError(
+        "续读位置无效，请沿用同一 cursor 并将上一段 nextOffset 作为 offset。",
+        "INVALID_OFFSET"
+      );
+    }
     const build = (end: number) =>
       result({
         segmented: true,
@@ -327,7 +421,7 @@ export function createMemoryServer(
         chunk: current.text.slice(offset, end),
       });
     let low = offset;
-    let high = current.text.length;
+    let high = Math.min(offset + MAX_RESULT_BYTES, current.text.length);
     while (low < high) {
       const mid = Math.ceil((low + high) / 2);
       if (
@@ -352,37 +446,51 @@ export function createMemoryServer(
     if (end < current.text.length && !current.offsets.has(end))
       current.offsets.set(end, -1);
     current.expires = Date.now() + SNAPSHOT_TTL_MS;
+    snapshots.delete(cursor);
+    snapshots.set(cursor, current);
     return build(end);
   };
   const run = (work: () => unknown): CallToolResult => {
     try {
-      snapshot = undefined;
       guard();
+      const { external } = store.dataVersion();
       const value = work();
       const response = result(value);
+      // 生成首段期间可能有其他连接删除/修改数据，不能把旧结果绑定到新版本。
+      const version = store.dataVersion();
+      if (external !== version.external) {
+        throw new MemoryError(
+          "读取期间档案已变化，请重新调用原工具。写入重试保持原 requestId 和参数。",
+          "CURSOR_EXPIRED"
+        );
+      }
       if (
         Buffer.byteLength(JSON.stringify(response), "utf8") <= MAX_RESULT_BYTES
       )
         return response;
       const text = JSON.stringify(value);
-      if (Buffer.byteLength(text, "utf8") > MAX_SNAPSHOT_BYTES)
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (bytes > MAX_SNAPSHOT_BYTES)
         throw new MemoryError("结果超过可续读上限，请缩小查询范围后重试。");
-      snapshot = {
+      const cursor = randomUUID();
+      prune(version, bytes);
+      snapshots.set(cursor, {
         opening:
           typeof value === "object" &&
           value !== null &&
           "autoExtract" in value &&
           "source" in value,
-        cursor: randomUUID(),
+        cursor,
         text,
+        bytes,
         hash: createHash("sha256").update(text, "utf8").digest("hex"),
-        version: store.dataVersion(),
+        version,
         expires: Date.now() + SNAPSHOT_TTL_MS,
         offsets: new Map([[0, -1]]),
-      };
-      return segment(0);
+      });
+      return segment(cursor, 0);
     } catch (error) {
-      return result({ error: safeMemoryError(error) }, true);
+      return failure(error);
     }
   };
   const readOnly = { readOnlyHint: true, openWorldHint: false };
@@ -393,7 +501,7 @@ export function createMemoryServer(
     {
       title: "继续读取工具结果",
       description:
-        "任何工具返回 segmented=true 时，先按 cursor 和 nextOffset 连续调用本工具；按 offset 拼接 chunk，直到 nextOffset 为 null，校验 totalLength（UTF-16）和 sha256（UTF-8），再解析完整 JSON。中途不要调用其他工具；失效时重试原工具，写入沿用同一 requestId 和全部参数。聚合工具名前缀以列表为准。完成传输后，原文自身 nextOffset 仍须用 memory_read_source 逐段读取。",
+        "任何工具返回 segmented=true 时，按对应 cursor 和 nextOffset 续读，按 offset 拼接 chunk，直到 nextOffset 为 null，校验 totalLength（UTF-16）和 sha256（UTF-8），再解析完整 JSON。数据变更或超时会失效，需重试原工具，写入沿用同一 requestId 和全部参数。聚合工具名前缀以列表为准。完成传输后，原文自身 nextOffset 仍须用 memory_read_source 逐段读取。",
       inputSchema: z
         .object({
           cursor: z.string().uuid(),
@@ -405,11 +513,9 @@ export function createMemoryServer(
     ({ cursor, offset }) => {
       try {
         guard();
-        if (!snapshot || cursor !== snapshot.cursor)
-          throw new MemoryError("续读游标无效或已失效，请重新调用原工具。");
-        return segment(offset);
+        return segment(cursor, offset);
       } catch (error) {
-        return result({ error: safeMemoryError(error) }, true);
+        return failure(error);
       }
     }
   );
@@ -423,7 +529,16 @@ export function createMemoryServer(
       inputSchema: recordTurnSchema,
       annotations: { ...write, destructiveHint: false, idempotentHint: true },
     },
-    (input) => run(() => store.recordTurn(input))
+    (input) =>
+      run(() => {
+        const receipt = store.recordTurn(input);
+        if (input.role !== "user") return receipt;
+        // 即使只看工具回执也能得知下一步。不得把尚未说出的回复当作最终回复。
+        return {
+          ...receipt,
+          next: "可见回复另用新 requestId 记录，拟回复标 draft。有长期价值时，用 memory_read_source({messageId:sourceId,compact:true}) 核对，查重后 memory_submit，读完并处理后 memory_finish_sources。",
+        };
+      })
   );
 
   server.registerTool(
@@ -608,7 +723,8 @@ export function createMemoryServer(
       run(() => {
         if (offset > 0 && revision === undefined) {
           throw new MemoryError(
-            "继续读取原文必须提供上一片段的 revision。请重新读取首段。"
+            "继续读取原文必须提供上一片段的 revision。请重新读取首段。",
+            "INVALID_ARGUMENTS"
           );
         }
         const source = store.getSource(messageId);
@@ -616,16 +732,23 @@ export function createMemoryServer(
           !source ||
           (revision !== undefined && source.revision !== revision)
         ) {
-          throw new MemoryError("来源不存在或已经修改，请重新读取原文。");
+          throw new MemoryError(
+            "来源不存在或已经修改，请重新读取原文。",
+            "SOURCE_CHANGED"
+          );
         }
         if (offset > source.content.length)
-          throw new MemoryError("原文读取位置超出范围，请从头读取。");
+          throw new MemoryError(
+            "原文读取位置超出范围，请从头读取。",
+            "INVALID_OFFSET"
+          );
         if (
           offset > 0 &&
           /[\uDC00-\uDFFF]/u.test(source.content.charAt(offset))
         ) {
           throw new MemoryError(
-            "原文读取位置落在字符中间，请使用上一片段返回的 nextOffset。"
+            "原文读取位置落在字符中间，请使用上一片段返回的 nextOffset。",
+            "INVALID_OFFSET"
           );
         }
         if (!compact) return sourceView(store, source, offset, length);
@@ -654,7 +777,7 @@ export function createMemoryServer(
     {
       title: "检索本地记忆",
       description:
-        "按短关键词及可选本地category检索本库记忆，默认只返回有效正式条目。开聊或回忆往事时设 includeCandidates:true，同时查找待核实的记忆。includeCandidates还会返回最近的未验证暂存provisionalCaptures，只供复核，不能作为来源；指定category时不返回没有分类的暂存候选。limit限制两个列表的总条数。候选和历史需按各自status理解；不同scope不能默认当作同一个说话人。返回的证据片段可能截断，可按messageId读取原文。",
+        "用空格分隔的短关键词查同时匹配的有效正式记忆。开聊或回忆往事设 includeCandidates:true，同时查候选与未验证暂存provisionalCaptures。limit限制记忆和暂存的总条数，优先有效正式记忆。未指定category且具体关键词未返回有效正式记忆时，sourceClues每页另给最多3条原文，用户原话优先。用nextSourcePage作为sourcePage翻页。按messageId和revision用memory_read_source核对角色、来源及上下文。模型自报未验证，助手建议不能当作用户原话。首次无匹配，换更宽的主题词再查，仍无依据只说暂未查到。指定category只查已分类条目。候选和历史按status理解，不同scope不能默认是同一说话人，暂存不能作为来源。",
       inputSchema: z
         .object({
           query: z.string().trim().max(200).optional(),
@@ -669,6 +792,15 @@ export function createMemoryServer(
           category: z.enum(["user_profile", "situational"]).optional(),
           includeCandidates: z.boolean().default(false),
           includeHistory: z.boolean().default(false),
+          sourcePage: z
+            .number()
+            .int()
+            .min(1)
+            .max(2_147_483_647)
+            .default(1)
+            .describe(
+              "原文线索页码，使用上次的 nextSourcePage，保持 query 和 limit 不变。"
+            ),
           limit: z.number().int().min(1).max(20).default(5),
         })
         .strict(),
@@ -680,28 +812,27 @@ export function createMemoryServer(
           ...args,
           limit: args.limit + 1,
         });
-        const terms = (args.query ?? "")
-          .normalize("NFKC")
-          .toLocaleLowerCase()
-          .split(/\s+/u)
-          .filter(Boolean);
+        const terms = searchTerms(args.query);
         const captureMatches =
           args.includeCandidates && !args.category
-            ? store.listCaptures().filter((capture) => {
-                const searchable =
-                  `${capture.text ?? ""} ${capture.reason ?? ""}`
-                    .normalize("NFKC")
-                    .toLocaleLowerCase();
-                return terms.every((term) => searchable.includes(term));
-              })
+            ? store
+                .listCaptures()
+                .filter((capture) =>
+                  matchesTerms(
+                    `${capture.text ?? ""} ${capture.reason ?? ""}`,
+                    terms
+                  )
+                )
             : [];
-        // 显式复核候选时，为两个列表分配名额；总条数和序列化体积共同受限。
-        const captureSlots = captureMatches.length
-          ? Math.max(
-              1,
-              args.limit - Math.min(matches.length, Math.ceil(args.limit / 2))
-            )
-          : 0;
+        // 先保留有效正式记忆，剩余名额由带来源的候选和未验证暂存共享。
+        const currentCount = matches.filter((memory) =>
+          store.isCurrent(memory)
+        ).length;
+        const reserved = Math.min(
+          matches.length,
+          Math.max(currentCount, Math.ceil(args.limit / 2))
+        );
+        const captureSlots = Math.max(0, args.limit - reserved);
         const provisionalCaptures = captureMatches
           .slice(0, captureSlots)
           .map((capture) => ({
@@ -715,19 +846,28 @@ export function createMemoryServer(
         const memories = matches
           .slice(0, args.limit - provisionalCaptures.length)
           .map((memory) => memoryView(store, memory));
+        const clues =
+          args.query &&
+          !args.category &&
+          !memories.some((m) => store.isCurrent(m))
+            ? searchSourceClues(store, args.query, args.limit, args.sourcePage)
+            : undefined;
         const task =
           chatStartClaim && args.chatStart ? openingTask() : undefined;
         return {
           ...task,
           memories,
           ...(args.includeCandidates ? { provisionalCaptures } : {}),
+          ...(clues?.items.length ? { sourceClues: clues.items } : {}),
+          ...(clues ? { nextSourcePage: clues.nextPage } : {}),
           hasMore:
             matches.length > memories.length ||
-            captureMatches.length > provisionalCaptures.length,
+            captureMatches.length > provisionalCaptures.length ||
+            Boolean(clues?.nextPage),
           ...(task && !memories.length && !provisionalCaptures.length
             ? {}
             : {
-                note: "候选不是已确认事实。暂存候选只检索最近50条，固定为unverified，不能作为原始来源。结构化记忆保留作用域、时间和来源；有更多结果时请缩小关键词或调整limit。",
+                note: "候选仅供参考，暂存只查最近50条，不能作为来源。原文线索按messageId、revision回读，核对角色及上下文，区分官方归档和模型自报。证据不足时换更宽的主题词再查，仍无依据只说暂未查到。更多结果可缩小关键词。",
               }),
         };
       })

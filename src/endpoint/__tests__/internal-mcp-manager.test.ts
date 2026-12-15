@@ -479,8 +479,7 @@ describe("InternalMCPManagerAdapter", () => {
           error: new Error("测试错误"),
         });
         expect(consoleSpy).toHaveBeenCalledWith(
-          expect.stringContaining("MCP 服务 test-service 出错"),
-          expect.any(Error)
+          expect.stringContaining("MCP 服务 test-service 出错")
         );
       }
 

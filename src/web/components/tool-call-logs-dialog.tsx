@@ -58,6 +58,21 @@ import type {
   ToolCallRecord,
 } from "../../types";
 
+const memoryDiagnostics = new Map([
+  ["INVALID_ARGUMENTS", "参数格式或长度不对"],
+  ["REQUEST_ID_CONFLICT", "同一对话内的编号已用于其他内容"],
+  ["CURSOR_EXPIRED", "结果已失效，需重新读取"],
+  ["INVALID_OFFSET", "续读位置不正确"],
+  ["SOURCE_CHANGED", "原文已更新，需从头读取"],
+  ["MEMORY_ERROR", "记忆库未接受这次操作"],
+  ["INTERNAL_ERROR", "记忆服务处理异常"],
+  ["CALL_FAILED", "工具调用未完成"],
+  ["RECORDED", "已归档"],
+  ["DUPLICATE", "已记录过，未重复写入"],
+  ["MORE_SEGMENTS", "还有内容待续读"],
+  ["LAST_SEGMENT", "已返回最后一段"],
+]);
+
 export function ToolCallLogsDialog() {
   const [open, setOpen] = useState(false);
   const [logs, setLogs] = useState<ToolCallRecord[]>([]);
@@ -271,6 +286,15 @@ export function ToolCallLogsDialog() {
                         <TableCell className="font-medium">
                           <div>
                             <div>{log.toolName}</div>
+                            {typeof log.viaEndpoint === "boolean" && (
+                              <div className="text-xs text-muted-foreground">
+                                {log.viaEndpoint ? "小智接入点" : "其他调用"}
+                                {log.diagnostic &&
+                                memoryDiagnostics.has(log.diagnostic)
+                                  ? ` · ${memoryDiagnostics.get(log.diagnostic)}`
+                                  : ""}
+                              </div>
+                            )}
                             {log.originalToolName &&
                               log.originalToolName !== log.toolName && (
                                 <div className="text-xs text-muted-foreground">

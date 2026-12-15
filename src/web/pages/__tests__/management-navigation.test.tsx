@@ -179,7 +179,7 @@ it("看板无需连接记忆服务即可复制完整的正式角色提示词", a
     expect.stringContaining("archive__memory_search")
   );
   expect(write).toHaveBeenCalledWith(memoryRolePrompt("archive"));
-  const copied = write.mock.calls.at(-1)?.[0];
+  const copied = write.mock.calls[write.mock.calls.length - 1]?.[0];
   expect(copied).toContain("archive__memory_record_turn");
   expect(copied).toContain(
     "archive__memory_read_source({messageId:sourceId,compact:true})"

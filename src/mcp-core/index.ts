@@ -69,6 +69,8 @@ export { TransportFactory } from "./transport-factory.js";
 // 工具函数导出
 // =========================
 
+export { getToolCallId, withToolCallId } from "./tool-call-context.js";
+
 export {
   TypeFieldNormalizer,
   normalizeTypeField,

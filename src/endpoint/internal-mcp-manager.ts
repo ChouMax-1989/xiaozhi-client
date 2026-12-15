@@ -39,7 +39,7 @@ export class InternalMCPManagerAdapter implements IMCPServiceManager {
     });
 
     this.mcpManager.on("error", (data) => {
-      console.error(`MCP 服务 ${data.serverName} 出错:`, data.error);
+      console.error(`MCP 服务 ${data.serverName} 出错`);
     });
   }
 

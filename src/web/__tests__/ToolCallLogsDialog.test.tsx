@@ -54,6 +54,42 @@ describe("ToolCallLogsDialog", () => {
     });
   });
 
+  it("在列表区分小智和其他调用，并直说归档失败的原因", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({
+      json: async () => ({
+        success: true,
+        data: {
+          records: [
+            {
+              toolName: "memory_record_turn",
+              success: false,
+              viaEndpoint: true,
+              diagnostic: "REQUEST_ID_CONFLICT",
+            },
+            {
+              toolName: "memory_record_turn",
+              success: true,
+              viaEndpoint: false,
+              diagnostic: "DUPLICATE",
+            },
+          ],
+          total: 2,
+          hasMore: false,
+        },
+      }),
+    } as Response);
+    render(<ToolCallLogsDialog />);
+    fireEvent.click(screen.getByRole("button", { name: /调用日志/ }));
+    expect(
+      await screen.findByText(
+        /小智接入点 · 同一对话内的编号/,
+        {},
+        { timeout: 3000 }
+      )
+    ).toBeVisible();
+    expect(screen.getByText(/其他调用 · 已记录过/)).toBeVisible();
+  });
+
   it("应该正确渲染触发按钮", () => {
     render(<ToolCallLogsDialog />);
 

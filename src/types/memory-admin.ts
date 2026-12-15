@@ -1,6 +1,14 @@
 // biome-ignore lint/nursery/useImportRestrictions: 管理协议只引用记忆领域类型，避免引入运行时模块。
 import type { MemoryRecord, SourceMessage } from "../memory/types.js";
 
+/** 工作进程和管理端共用的可公开错误文案。 */
+export const CONFIRM_ERRORS = {
+  stale: "候选记忆已改变，请刷新后重试。",
+  time: "该记忆尚未生效或已过期。",
+  source: "缺少有效的用户原话，请重新核对来源。",
+  conflict: "该人物已有相同字段和条件的正式记忆，请先核对。",
+} as const;
+
 /** 网页管理接口只传递必要正文，不返回官方凭据或原始工具载荷。 */
 export type MemorySourceView = Omit<SourceMessage, "raw">;
 
@@ -145,6 +153,13 @@ export type MemoryAdminRequest =
   | { action: "summaries" }
   | { action: "captures" }
   | { action: "operations"; limit?: number }
+  | {
+      action: "confirm";
+      id: string;
+      revision: number;
+      person: string;
+      reason?: string;
+    }
   | { action: "retire"; id: string; revision: number; reason: string }
   | { action: "delete"; id: string; revision: number }
   | { action: "undo"; operationId: string }

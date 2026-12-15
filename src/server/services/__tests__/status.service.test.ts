@@ -119,12 +119,8 @@ describe("StatusService", () => {
       expect(mockLogger.debug).toHaveBeenCalledWith(
         "客户端状态更新，来源: test-source",
         {
-          old: {
-            status: "disconnected",
-            mcpEndpoint: "",
-            activeMCPServers: [],
-          },
-          new: status,
+          old: "disconnected",
+          new: "connected",
         }
       );
 
@@ -190,10 +186,7 @@ describe("StatusService", () => {
 
       statusService.updateClientInfo({ status: "connected" });
 
-      expect(mockLogger.error).toHaveBeenCalledWith(
-        "更新客户端状态失败:",
-        error
-      );
+      expect(mockLogger.error).toHaveBeenCalledWith("更新客户端状态失败");
       expect(mockEventBus.emitEvent).toHaveBeenCalledWith("status:error", {
         error: error,
         operation: "updateClientInfo",
@@ -599,8 +592,11 @@ describe("StatusService", () => {
 
   describe("setMcpEndpoint", () => {
     it("should set MCP endpoint", () => {
-      const endpoint = "ws://localhost:4000";
+      const endpoint = "ws://localhost:4000?token=secret";
       statusService.setMcpEndpoint(endpoint);
+      expect(JSON.stringify(mockLogger.debug.mock.calls)).not.toContain(
+        "secret"
+      );
 
       const status = statusService.getClientStatus();
       expect(status.mcpEndpoint).toBe(endpoint);

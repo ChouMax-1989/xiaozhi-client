@@ -413,36 +413,30 @@ export class MCPConnection {
       JSON.stringify(redactToolLogValue(arguments_, sensitive))
     );
 
+    const request = { name, arguments: arguments_ || {} };
     try {
-      const result = await this.client.callTool({
-        name,
-        arguments: arguments_ || {},
-      });
-
-      console.debug(
-        `工具 ${name} 调用成功，结果:`,
-        `${JSON.stringify(redactToolLogValue(result, sensitive)).substring(0, 500)}...`
-      );
-
-      return result as ToolCallResult;
-    } catch (error) {
-      // 检测是否为会话过期错误
-      if (this.isSessionExpiredError(error)) {
+      let result: ToolCallResult;
+      try {
+        result = (await this.client.callTool(request)) as ToolCallResult;
+      } catch (error) {
+        if (!this.isSessionExpiredError(error)) throw error;
         console.warn(
           `[MCP-${this.name}] 检测到会话过期，尝试重新连接并重试...`
         );
-
-        // 自动重连
         await this.reconnect();
-
-        // 重试工具调用
-        return await this.client.callTool({
-          name,
-          arguments: arguments_ || {},
-        });
+        result = (await this.client.callTool(request)) as ToolCallResult;
       }
 
-      // 其他错误正常抛出
+      if (result.isError) {
+        console.error(`工具 ${name} 调用失败：工具返回错误`);
+      } else {
+        console.debug(
+          `工具 ${name} 调用成功，结果:`,
+          `${JSON.stringify(redactToolLogValue(result, sensitive)).substring(0, 500)}...`
+        );
+      }
+      return result;
+    } catch (error) {
       console.error(
         `工具 ${name} 调用失败:`,
         redactToolLogValue(

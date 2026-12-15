@@ -23,6 +23,7 @@ import { EventEmitter } from "node:events";
 import type { Endpoint } from "./endpoint.js";
 import { Endpoint as EndpointClass } from "./endpoint.js";
 import { SharedMCPAdapter } from "./shared-mcp-adapter.js";
+import { EndpointConnectionCancelledError } from "./types.js";
 import type {
   EndpointManagerConfig,
   IMCPServiceManager,
@@ -96,10 +97,7 @@ export class EndpointManager extends EventEmitter {
       };
       const errorHandler = (...args: unknown[]) => {
         const data = args[0] as MCPErrorEvent;
-        console.error(
-          `[EndpointManager] MCP 服务连接失败: ${data.serverName}`,
-          data.error
-        );
+        console.error(`[EndpointManager] MCP 服务连接失败: ${data.serverName}`);
       };
 
       mcpManager.on("connected", connectedHandler);
@@ -129,7 +127,8 @@ export class EndpointManager extends EventEmitter {
       const endpointInstance = new EndpointClass(
         endpoint,
         this.sharedMCPAdapter,
-        this.config?.defaultReconnectDelay
+        this.config?.defaultReconnectDelay,
+        this.config
       );
 
       this.addEndpointInternal(endpointInstance);
@@ -167,7 +166,9 @@ export class EndpointManager extends EventEmitter {
     this.connectionStates.set(url, {
       endpoint: url,
       connected: false,
-      initialized: false,
+      get initialized() {
+        return this.connected && endpoint.isInitialized();
+      },
     });
 
     if (typeof endpoint.setDisconnectHandler === "function") {
@@ -175,7 +176,6 @@ export class EndpointManager extends EventEmitter {
         const status = this.connectionStates.get(url);
         if (status) {
           status.connected = false;
-          status.initialized = false;
           if (error) status.lastError = error;
         }
         this.scheduleReconnect(url);
@@ -265,19 +265,8 @@ export class EndpointManager extends EventEmitter {
       }
 
       promises.push(
-        this.connectSingleEndpoint(url, endpoint).catch((error) => {
-          console.error(
-            `[EndpointManager] 连接失败: ${sliceEndpoint(url)}`,
-            error
-          );
-          // 更新失败状态
-          const status = this.connectionStates.get(url);
-          if (status) {
-            status.connected = false;
-            status.initialized = false;
-            status.lastError =
-              error instanceof Error ? error.message : String(error);
-          }
+        this.connectSingleEndpoint(url, endpoint).catch(() => {
+          console.error(`[EndpointManager] 连接失败: ${sliceEndpoint(url)}`);
         })
       );
     }
@@ -315,7 +304,6 @@ export class EndpointManager extends EventEmitter {
       const status = this.connectionStates.get(endpoint);
       if (status) {
         status.connected = false;
-        status.initialized = false;
       }
 
       console.debug(
@@ -334,7 +322,7 @@ export class EndpointManager extends EventEmitter {
     for (const endpoint of this.endpoints.values()) {
       promises.push(
         Promise.resolve().then(() => {
-          endpoint.disconnect();
+          return endpoint.disconnect();
         })
       );
     }
@@ -344,7 +332,6 @@ export class EndpointManager extends EventEmitter {
     // 重置所有状态
     for (const status of this.connectionStates.values()) {
       status.connected = false;
-      status.initialized = false;
     }
 
     console.debug("[EndpointManager] 所有接入点已断开连接");
@@ -412,36 +399,22 @@ export class EndpointManager extends EventEmitter {
    *               注意：此参数只控制断开和重新连接之间的等待时间，不影响底层 Endpoint 实例的重连延迟
    */
   async reconnect(endpoint?: string, delay = 1000): Promise<void> {
-    console.info("[EndpointManager] 开始重连");
-
-    // 先断开连接
-    await this.disconnect(endpoint);
-
-    // 等待一段时间
-    console.debug(`[EndpointManager] 等待 ${delay}ms 后重连`);
-    await new Promise((resolve) => setTimeout(resolve, delay));
-
-    // 再重新连接
-    await this.connect(endpoint);
-
-    console.info("[EndpointManager] 重连完成");
+    if (endpoint) return this.reconnectEndpoint(endpoint, delay);
+    return this.reconnectAll(delay);
   }
 
   /**
    * 重连所有端点
    */
-  async reconnectAll(): Promise<void> {
+  async reconnectAll(delay?: number): Promise<void> {
     console.info("[EndpointManager] 开始重连所有接入点");
 
     const promises: Promise<void>[] = [];
 
     for (const [url, endpoint] of this.endpoints) {
       promises.push(
-        this.reconnectSingleEndpoint(url, endpoint).catch((error) => {
-          console.error(
-            `[EndpointManager] 重连失败: ${sliceEndpoint(url)}`,
-            error
-          );
+        this.reconnectSingleEndpoint(url, endpoint, delay).catch(() => {
+          console.error(`[EndpointManager] 重连失败: ${sliceEndpoint(url)}`);
         })
       );
     }
@@ -454,13 +427,13 @@ export class EndpointManager extends EventEmitter {
    *
    * @param url - 要重连的端点 URL
    */
-  async reconnectEndpoint(url: string): Promise<void> {
+  async reconnectEndpoint(url: string, delay?: number): Promise<void> {
     const endpoint = this.endpoints.get(url);
     if (!endpoint) {
       throw new Error(`接入点不存在: ${sliceEndpoint(url)}`);
     }
 
-    await this.reconnectSingleEndpoint(url, endpoint);
+    await this.reconnectSingleEndpoint(url, endpoint, delay);
   }
 
   /**
@@ -527,38 +500,19 @@ export class EndpointManager extends EventEmitter {
 
     // 更新状态为连接中
     status.connected = false;
-    status.initialized = false;
 
     // 执行连接
     try {
       await endpoint.connect();
     } catch (error) {
+      if (error instanceof EndpointConnectionCancelledError) return;
       status.connected = false;
-      status.initialized = false;
       status.lastError = error instanceof Error ? error.message : String(error);
       this.scheduleReconnect(url);
       throw error;
     }
 
-    if (
-      !this.desiredConnections.has(url) ||
-      this.endpoints.get(url) !== endpoint
-    ) {
-      await endpoint.disconnect();
-      return;
-    }
-
-    const pendingRetry = this.retryTimers.get(url);
-    if (pendingRetry) clearTimeout(pendingRetry);
-    this.retryTimers.delete(url);
-
-    // 更新连接成功状态
-    status.connected = true;
-    status.initialized = true;
-    status.lastConnected = new Date();
-    status.lastError = undefined;
-
-    console.info(`[EndpointManager] 端点连接成功: ${sliceEndpoint(url)}`);
+    await this.finishConnection(url, endpoint, status);
   }
 
   private stopReconnect(url: string): void {
@@ -586,7 +540,8 @@ export class EndpointManager extends EventEmitter {
    */
   private async reconnectSingleEndpoint(
     url: string,
-    endpoint: Endpoint
+    endpoint: Endpoint,
+    delay?: number
   ): Promise<void> {
     const status = this.connectionStates.get(url);
     if (!status) {
@@ -600,15 +555,23 @@ export class EndpointManager extends EventEmitter {
 
     // 执行重连
     status.connected = false;
-    status.initialized = false;
     try {
-      await endpoint.reconnect();
+      await endpoint.reconnect(delay);
     } catch (error) {
+      if (error instanceof EndpointConnectionCancelledError) return;
       status.lastError = error instanceof Error ? error.message : String(error);
       this.scheduleReconnect(url);
       throw error;
     }
 
+    await this.finishConnection(url, endpoint, status);
+  }
+
+  private async finishConnection(
+    url: string,
+    endpoint: Endpoint,
+    status: SimpleConnectionStatus
+  ): Promise<void> {
     if (
       !this.desiredConnections.has(url) ||
       this.endpoints.get(url) !== endpoint
@@ -616,16 +579,17 @@ export class EndpointManager extends EventEmitter {
       await endpoint.disconnect();
       return;
     }
+    // 对端可能在打开后的同一轮事件中就断开，保留已安排的重试。
+    if (!endpoint.isConnected()) return;
     const pendingRetry = this.retryTimers.get(url);
     if (pendingRetry) clearTimeout(pendingRetry);
     this.retryTimers.delete(url);
 
     // 更新连接成功状态
     status.connected = true;
-    status.initialized = true;
     status.lastConnected = new Date();
     status.lastError = undefined;
 
-    console.info(`[EndpointManager] 端点重连成功: ${sliceEndpoint(url)}`);
+    console.info(`[EndpointManager] 端点连接成功: ${sliceEndpoint(url)}`);
   }
 }

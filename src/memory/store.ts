@@ -12,8 +12,11 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 // biome-ignore lint/nursery/useImportRestrictions: 管理协议使用独立类型入口，不引入聚合模块的运行时依赖。
 import type * as Admin from "../types/memory-admin.js";
+// biome-ignore lint/nursery/useImportRestrictions: 与 HTTP 服务共用错误白名单。
+import { CONFIRM_ERRORS } from "../types/memory-admin.js";
 // biome-ignore lint/nursery/useImportRestrictions: 与前端共用纯展示分类。
 import { getMemoryCategory } from "../types/memory-display.js";
+import { matchesTerms, searchTerms } from "./recall.js";
 import {
   type ArchiveChat,
   type ArchiveMessage,
@@ -66,7 +69,13 @@ interface PageOptions {
 
 const identifierSchema = z.string().min(1).max(200);
 const revisionSchema = z.number().int().positive().safe();
-const supportedUndoKinds = new Set(["add", "replace", "reinforce", "retire"]);
+const supportedUndoKinds = new Set([
+  "add",
+  "replace",
+  "reinforce",
+  "retire",
+  "confirm",
+]);
 
 function pagination(options: PageOptions) {
   const input = z
@@ -208,8 +217,14 @@ export class MemoryStore {
     this.db.close();
   }
 
-  dataVersion(): number {
-    return Number(this.db.prepare("PRAGMA data_version").get()?.data_version);
+  dataVersion() {
+    // data_version 只反映其他连接的提交，另计本连接实际写入，避免同进程改版后续读旧快照。
+    const row = this.db
+      .prepare(
+        "SELECT data_version, total_changes() AS local FROM pragma_data_version"
+      )
+      .get();
+    return { external: Number(row?.data_version), local: Number(row?.local) };
   }
 
   private transaction<T>(work: () => T): T {
@@ -301,7 +316,18 @@ export class MemoryStore {
   recordTurn(value: RecordTurn) {
     const input = recordTurnSchema.parse(value);
     return this.transaction(() => {
-      const key = `record_turn:${input.requestId}`;
+      const chatId = `model_chat_${digest([this.agentId, input.conversationId])}`;
+      // 旧版按全局请求号缓存，只有回执属于本会话时才沿用原键及指纹检查。
+      const legacyKey = `record_turn:${input.requestId}`;
+      const legacy = this.db
+        .prepare(
+          "SELECT json_extract(json, '$.chatId') AS chat FROM requests WHERE id = ?"
+        )
+        .get(legacyKey);
+      const key =
+        legacy?.chat === chatId
+          ? legacyKey
+          : `record_turn_v2:${chatId}:${input.requestId}`;
       const cached = this.cachedRequest<{
         receiptId: string;
         sourceId: string;
@@ -310,7 +336,6 @@ export class MemoryStore {
         assistantStage?: "draft" | "final" | "unknown";
       }>(key, input);
       if (cached) return { ...cached, duplicate: true };
-      const chatId = `model_chat_${digest([this.agentId, input.conversationId])}`;
       const sourceId = `model_msg_${randomUUID()}`;
       const receiptId = randomUUID();
       const createdAt = new Date().toISOString();
@@ -466,13 +491,52 @@ export class MemoryStore {
   }
 
   listMessages(
-    options: PageOptions & { chatId?: string } = {}
+    options: PageOptions & { chatId?: string; recallOnly?: boolean } = {}
   ): Admin.MemoryPage<Admin.MemorySourceView> {
     const { query, page, pageSize, offset } = pagination(options);
     const chatId = identifierSchema.optional().parse(options.chatId) ?? null;
-    const where = `(? IS NULL OR chat_id = ?) AND (? = ''
-      OR instr(lower(json_extract(json, '$.content')), lower(?)) > 0)`;
-    const parameters = [chatId, chatId, query, query];
+    const role = "json_extract(json, '$.role')";
+    const roleFilter = options.recallOnly
+      ? `AND ${role} IN ('user', 'assistant')`
+      : "";
+    const roleOrder = options.recallOnly ? `(${role} = 'user') DESC,` : "";
+    const where = `(? IS NULL OR chat_id = ?) ${roleFilter}`;
+    const parameters = [chatId, chatId];
+    const order = `${roleOrder} COALESCE(json_extract(json, '$.createdAt'), json_extract(json, '$.recordedAt')) DESC, rowid DESC`;
+    if (query) {
+      // 仅扫描正文并按匹配条数分页，避免一次载入全部原始信封。
+      const terms = searchTerms(query);
+      const db = this.db;
+      const sql = `SELECT id, json_extract(json, '$.content') AS content FROM messages WHERE ${where} ORDER BY ${order}`;
+      function* scan() {
+        const rows = db.prepare(sql);
+        if (rows.iterate) {
+          yield* rows.iterate(...parameters);
+          return;
+        }
+        // Node 22.12 尚无 iterate，仅预取标识，逐条读取正文。
+        const ids = db
+          .prepare(`SELECT id FROM messages WHERE ${where} ORDER BY ${order}`)
+          .all(...parameters);
+        const read = db.prepare(
+          "SELECT id, json_extract(json, '$.content') AS content FROM messages WHERE id = ?"
+        );
+        for (const { id } of ids) {
+          const row = read.get(id);
+          if (row) yield row;
+        }
+      }
+      const items: Admin.MemorySourceView[] = [];
+      let total = 0;
+      for (const row of scan()) {
+        if (!matchesTerms(String(row.content), terms)) continue;
+        total++;
+        if (total <= offset || items.length >= pageSize) continue;
+        const source = this.getSource(String(row.id));
+        if (source) items.push(sourceView(source));
+      }
+      return { items, page, pageSize, total };
+    }
     const total = Number(
       this.db
         .prepare(`SELECT COUNT(*) AS count FROM messages WHERE ${where}`)
@@ -480,7 +544,7 @@ export class MemoryStore {
     );
     const items = this.db
       .prepare(`SELECT json, processed_revision FROM messages WHERE ${where}
-        ORDER BY COALESCE(json_extract(json, '$.createdAt'), json_extract(json, '$.recordedAt')) DESC, rowid DESC LIMIT ? OFFSET ?`)
+        ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...parameters, pageSize, offset)
       .map((row) =>
         sourceView({
@@ -667,7 +731,7 @@ export class MemoryStore {
     if (category) {
       const matching = this.db
         .prepare(`SELECT json FROM memories WHERE ${where}
-        ORDER BY json_extract(json, '$.observedAt') DESC, id`)
+        ORDER BY COALESCE(json_extract(json, '$.confirmedAt'),json_extract(json, '$.observedAt'),json_extract(json, '$.createdAt')) DESC, id`)
         .all(...parameters)
         .map((row) => parseRow<MemoryRecord>(row) as MemoryRecord)
         .filter((memory) => getMemoryCategory(memory) === category);
@@ -685,7 +749,7 @@ export class MemoryStore {
     );
     const items = this.db
       .prepare(`SELECT json FROM memories WHERE ${where}
-        ORDER BY json_extract(json, '$.observedAt') DESC, id LIMIT ? OFFSET ?`)
+        ORDER BY COALESCE(json_extract(json, '$.confirmedAt'),json_extract(json, '$.observedAt'),json_extract(json, '$.createdAt')) DESC, id LIMIT ? OFFSET ?`)
       .all(...parameters, pageSize, offset)
       .map((row) => parseRow<MemoryRecord>(row) as MemoryRecord);
     return { items, page, pageSize, total };
@@ -725,7 +789,7 @@ export class MemoryStore {
       .map((row) => parseRow<MemoryRecord>(row) as MemoryRecord);
   }
 
-  private isCurrent(memory: MemoryRecord): boolean {
+  isCurrent(memory: MemoryRecord): boolean {
     const now = new Date().toISOString();
     return (
       memory.status === "active" &&
@@ -744,10 +808,7 @@ export class MemoryStore {
       limit?: number;
     } = {}
   ): MemoryRecord[] {
-    const terms = normalized(options.query ?? "")
-      .toLocaleLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
+    const terms = searchTerms(options.query);
     const limit = Math.max(1, Math.min(options.limit ?? 20, 50));
     return this.allMemories()
       .filter((memory) => {
@@ -760,14 +821,17 @@ export class MemoryStore {
           !options.includeHistory
         )
           return false;
-        const searchable = normalized(
-          `${memory.subject.label ?? "说话人"} ${memory.facet} ${memory.value} ${memory.conditions}`
-        ).toLocaleLowerCase();
-        return terms.every((term) => searchable.includes(term));
+        return matchesTerms(
+          `${memory.subject.label ?? "说话人"} ${memory.facet} ${memory.value} ${memory.conditions}`,
+          terms
+        );
       })
       .sort(
         (a, b) =>
-          (b.observedAt ?? "").localeCompare(a.observedAt ?? "") ||
+          Number(this.isCurrent(b)) - Number(this.isCurrent(a)) ||
+          (b.confirmedAt ?? b.observedAt ?? "").localeCompare(
+            a.confirmedAt ?? a.observedAt ?? ""
+          ) ||
           a.id.localeCompare(b.id)
       )
       .slice(0, limit);
@@ -875,7 +939,10 @@ export class MemoryStore {
     if (row.json === '{"deleted":true}')
       throw new MemoryError("该请求涉及已删除记忆，不能重试恢复。");
     if (row.fingerprint !== digest(input))
-      throw new MemoryError("请求标识已用于不同内容，请创建新的请求标识");
+      throw new MemoryError(
+        "请求标识 requestId 已用于不同内容。新内容请换 requestId；重试原内容请保持全部参数不变。",
+        "REQUEST_ID_CONFLICT"
+      );
     return parseRow<T>(row);
   }
 
@@ -1357,6 +1424,80 @@ export class MemoryStore {
         })
       );
       return { deleted: true, id };
+    });
+  }
+
+  /** 只确认这一条记忆的归属，不把同一次聊天的所有人都视作该人物。 */
+  confirmCandidate(
+    id: string,
+    revision: number,
+    person: string,
+    reason?: string
+  ) {
+    identifierSchema.parse(id);
+    revisionSchema.parse(revision);
+    const label = z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .regex(/^[^\p{Cc}]+$/u)
+      .parse(person);
+    const note = z.string().trim().min(1).max(1000).optional().parse(reason);
+    return this.transaction(() => {
+      const before = this.getMemory(id);
+      if (before?.status !== "candidate" || before.revision !== revision)
+        throw new MemoryError(CONFIRM_ERRORS.stale);
+      if (
+        !before.sources.length ||
+        before.sources.some((ref) => {
+          const message = this.getSource(ref.messageId);
+          return (
+            message?.role !== "user" ||
+            message.revision !== ref.revision ||
+            !ref.quote.trim() ||
+            !message.content.includes(ref.quote)
+          );
+        })
+      )
+        throw new MemoryError(CONFIRM_ERRORS.source);
+      const confirmedAt = new Date().toISOString();
+      const memory: MemoryRecord = {
+        ...before,
+        status: "active",
+        revision: revision + 1,
+        subject: { kind: "related_person", label },
+        confirmedAt,
+        reason: note ?? "本机管理员已核对原话和人物归属",
+      };
+      if (!this.isCurrent(memory)) throw new MemoryError(CONFIRM_ERRORS.time);
+      if (
+        this.allMemories().some(
+          (item) =>
+            this.isCurrent(item) &&
+            item.subject.kind !== "entity" &&
+            normalized(
+              item.subject.label ??
+                (item.subject.kind === "speaker" ? this.ownerId : undefined) ??
+                ""
+            ) === normalized(label) &&
+            normalized(item.facet) === normalized(memory.facet) &&
+            normalized(item.conditions) === normalized(memory.conditions)
+        )
+      )
+        throw new MemoryError(CONFIRM_ERRORS.conflict);
+      this.writeMemory(memory);
+      const operation: Operation = {
+        id: randomUUID(),
+        kind: "confirm",
+        createdAt: confirmedAt,
+        reason: memory.reason,
+        snapshots: [{ id, before, afterRevision: memory.revision }],
+      };
+      this.db
+        .prepare("INSERT INTO operations VALUES (?, ?)")
+        .run(operation.id, canonical(operation));
+      return { id, revision: memory.revision, status: "active" as const };
     });
   }
 

@@ -61,6 +61,11 @@ export const memoryRoutes: RouteDefinition[] = [
   },
   {
     method: "POST",
+    path: "/api/memory/entries/:id/confirm",
+    handler: h((handler, c) => handler.confirmEntry(c)),
+  },
+  {
+    method: "POST",
     path: "/api/memory/entries/:id/retire",
     handler: h((handler, c) => handler.retireEntry(c)),
   },

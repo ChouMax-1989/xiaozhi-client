@@ -136,6 +136,11 @@ export const memoryApi = {
     request<MemoryDetailView | null>(`/entries/${encodeURIComponent(id)}`, {
       signal,
     }),
+  confirm: (id: string, revision: number, person: string, reason?: string) =>
+    request<{ id: string; revision: number; status: "active" }>(
+      `/entries/${encodeURIComponent(id)}/confirm`,
+      { method: "POST", body: JSON.stringify({ revision, person, reason }) }
+    ),
   retire: (id: string, revision: number, reason: string) =>
     request<{ operationId: string; memory: MemoryRecord }>(
       `/entries/${encodeURIComponent(id)}/retire`,

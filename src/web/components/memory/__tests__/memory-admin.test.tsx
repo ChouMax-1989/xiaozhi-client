@@ -79,6 +79,18 @@ const detail: MemoryDetailView = {
   ],
 };
 
+const candidate: MemoryDetailView = {
+  memory: { ...memory, status: "candidate" },
+  versions: [{ ...memory, status: "candidate" }],
+  sources: detail.sources.map((source) => ({
+    ...source,
+    currentRevision: source.revision,
+    message: source.message
+      ? { ...source.message, origin: "model_reported", createdAt: null }
+      : null,
+  })),
+};
+
 function ok(data: unknown) {
   return new Response(JSON.stringify({ success: true, data }), {
     headers: { "Content-Type": "application/json" },
@@ -319,6 +331,143 @@ describe("记忆库管理交互", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("候选默认展示完整原文，手填归属人物并核对后才转为正式，成功刷新详情和列表", async () => {
+    const active: MemoryRecord = {
+      ...memory,
+      revision: 4,
+      subject: { kind: "related_person", label: "小林" },
+      confirmedAt: "2026-11-16T08:00:00Z",
+    };
+    vi.spyOn(memoryApi, "detail")
+      .mockResolvedValueOnce(candidate)
+      .mockResolvedValue({
+        ...candidate,
+        memory: active,
+        versions: [candidate.memory, active],
+      });
+    const send = vi
+      .fn()
+      .mockResolvedValue(ok({ id: memory.id, revision: 4, status: "active" }));
+    vi.stubGlobal("fetch", send);
+    const user = userEvent.setup();
+    const onChanged = vi.fn();
+    render(
+      <MemoryDetailSheet
+        selection={{ id: memory.id }}
+        onClose={vi.fn()}
+        onChanged={onChanged}
+      />
+    );
+    expect(
+      await screen.findByText("我喜欢喝无糖绿茶。晚上一般不喝。")
+    ).toBeVisible();
+    expect(screen.getByText("模型提交")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "确认候选记忆" }));
+    const person = screen.getByLabelText("归属人物（必填）");
+    const submit = screen.getByRole("button", {
+      name: "已核对原话，转为正式记忆",
+    });
+    expect(person).toHaveValue("");
+    await user.type(person, "  ");
+    expect(submit).toBeDisabled();
+    expect(send).not.toHaveBeenCalled();
+    await user.type(person, "小林 ");
+    await user.click(submit);
+    expect(send).toHaveBeenCalledWith(
+      `/api/memory/entries/${memory.id}/confirm`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ revision: 3, person: "小林" }),
+      })
+    );
+    expect(await screen.findByText("生效中")).toBeVisible();
+    expect(screen.getByText("管理员确认时间")).toBeVisible();
+    expect(screen.getByText(/相关人物 · 小林/)).toBeVisible();
+    expect(screen.getByText("模型提交")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "确认候选记忆" })
+    ).not.toBeInTheDocument();
+    expect(onChanged).toHaveBeenCalledOnce();
+    await user.click(screen.getByLabelText("查看版本"));
+    await user.click(screen.getByRole("option", { name: /版本 3 · 历史版本/ }));
+    expect(screen.getByText("候选")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "确认候选记忆" })
+    ).not.toBeInTheDocument();
+  });
+
+  it("候选确认冲突保留输入，取消后重新核对时不沿用原人物", async () => {
+    vi.spyOn(memoryApi, "detail").mockResolvedValue(candidate);
+    const confirm = vi
+      .spyOn(memoryApi, "confirm")
+      .mockRejectedValue(new Error("候选记忆已改变，请刷新后重试。"));
+    const user = userEvent.setup();
+    const onChanged = vi.fn();
+    render(
+      <MemoryDetailSheet
+        selection={{ id: memory.id }}
+        onClose={vi.fn()}
+        onChanged={onChanged}
+      />
+    );
+    const open = await screen.findByRole("button", { name: "确认候选记忆" });
+    await user.click(open);
+    await user.type(screen.getByLabelText("归属人物（必填）"), "小陈");
+    await user.type(screen.getByLabelText("确认理由（选填）"), "  已核实  ");
+    await user.click(
+      screen.getByRole("button", { name: "已核对原话，转为正式记忆" })
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "候选记忆已改变"
+    );
+    expect(confirm).toHaveBeenCalledWith(memory.id, 3, "小陈", "已核实");
+    expect(screen.getByLabelText("归属人物（必填）")).toHaveValue("小陈");
+    expect(onChanged).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(open);
+    expect(screen.getByLabelText("归属人物（必填）")).toHaveValue("");
+    expect(confirm).toHaveBeenCalledOnce();
+  });
+
+  it.each(["原话改版", "原话缺失", "仅有助手", "引文不符"])(
+    "候选%s时不能确认，仍可停用和删除",
+    async (scenario) => {
+      vi.spyOn(memoryApi, "detail").mockResolvedValue({
+        ...candidate,
+        sources: candidate.sources.map((source) => ({
+          ...source,
+          currentRevision: scenario === "原话改版" ? 2 : 1,
+          message:
+            scenario === "原话缺失" || !source.message
+              ? null
+              : {
+                  ...source.message,
+                  role: scenario === "仅有助手" ? "assistant" : "user",
+                  content:
+                    scenario === "引文不符"
+                      ? "不相关的内容"
+                      : source.message.content,
+                },
+        })),
+      });
+      render(
+        <MemoryDetailSheet
+          selection={{ id: memory.id }}
+          onClose={vi.fn()}
+          onChanged={vi.fn()}
+        />
+      );
+      expect(await screen.findByText(/暂时无法确认这条候选记忆/)).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "确认候选记忆" })
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "停用这条记忆" })
+      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: "删除记忆" })).toBeEnabled();
+    }
+  );
+
   it("展示精确原话与来源变更提示，停用必须带理由和当前版本", async () => {
     vi.spyOn(memoryApi, "detail").mockResolvedValue(detail);
     const retire = vi.spyOn(memoryApi, "retire").mockResolvedValue({
@@ -427,7 +576,7 @@ describe("记忆库管理交互", () => {
   it("只为可撤销的操作提供确认入口，并在成功后刷新", async () => {
     const record = {
       id: "operation-allowed",
-      kind: "retire",
+      kind: "confirm",
       createdAt: "2026-11-13T08:00:00Z",
       canUndo: true,
       memoryIds: [memory.id],
@@ -437,7 +586,7 @@ describe("记忆库管理交互", () => {
       .spyOn(memoryApi, "operations")
       .mockResolvedValue([
         record,
-        { ...record, id: "operation-blocked", canUndo: false },
+        { ...record, kind: "retire", id: "operation-blocked", canUndo: false },
       ]);
     const undo = vi
       .spyOn(memoryApi, "undo")
@@ -448,6 +597,8 @@ describe("记忆库管理交互", () => {
       <MemoryOperations revision={0} onChanged={onChanged} onSelect={vi.fn()} />
     );
     await screen.findByText("操作 ID：operation-allowed");
+    expect(screen.getByText("确认候选记忆")).toBeVisible();
+    expect(screen.getByText("停用记忆")).toBeVisible();
     expect(screen.getAllByRole("button", { name: "撤销此操作" })).toHaveLength(
       1
     );

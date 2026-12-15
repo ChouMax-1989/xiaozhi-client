@@ -15,6 +15,7 @@ import { PassThrough, type Readable, type Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig, MCPServerConfig } from "../../../config/index.js";
 import { memoryRolePrompt } from "../../../memory/prompts.js";
+import { CONFIRM_ERRORS } from "../../../types/memory-admin.js";
 import {
   MemoryAdminProcessRunner,
   MemoryAdminService,
@@ -481,14 +482,17 @@ describe("记忆管理工作进程隔离", () => {
   });
 
   it.each([
+    ...Object.values(CONFIRM_ERRORS),
     "记忆不存在或已删除。",
     "目标记忆版本已改变，请刷新后重试。",
     "该请求涉及已删除记忆，不能重试恢复。",
-  ])("删除冲突返回可操作的安全提示：%s", async (message) => {
+  ])("确认或删除冲突返回可操作的安全提示：%s", async (message) => {
     const child = fakeChild();
     const runner = new MemoryAdminProcessRunner(() => child);
     const result = runner.run(
-      { action: "delete", id: "memory-test", revision: 1 },
+      Object.values(CONFIRM_ERRORS).some((value) => value === message)
+        ? { action: "confirm", id: "memory-test", revision: 1, person: "小林" }
+        : { action: "delete", id: "memory-test", revision: 1 },
       {},
       { timeoutMs: 1000, maxBytes: 1024 }
     );

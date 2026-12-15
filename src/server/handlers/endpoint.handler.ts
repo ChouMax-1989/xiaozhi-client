@@ -1,6 +1,7 @@
 import type { ConfigManager } from "@/config";
 import type { ConnectionStatus, EndpointManager } from "@/endpoint";
 import type { Context } from "hono";
+import { sliceEndpoint } from "../../endpoint/utils.js";
 /**
  * 接入点管理 Handler
  *
@@ -61,7 +62,7 @@ export class EndpointHandler {
     try {
       body = await c.req.json();
     } catch (error) {
-      this.logger.error("JSON解析失败:", error);
+      this.logger.error("JSON解析失败");
       return {
         ok: false,
         response: c.fail(
@@ -122,7 +123,6 @@ export class EndpointHandler {
     }
 
     const endpoint = parseResult.endpoint;
-    this.logger.debug(`处理获取接入点状态请求: ${endpoint}`);
     try {
       // 获取连接状态
       const connectionStatus = this.endpointManager.getConnectionStatus();
@@ -134,10 +134,9 @@ export class EndpointHandler {
         return c.fail("ENDPOINT_NOT_FOUND", "端点不存在", undefined, 500);
       }
 
-      this.logger.debug(`获取接入点状态成功: ${endpoint}`);
       return c.success(endpointStatus);
     } catch (error) {
-      this.logger.error("获取接入点状态失败:", error);
+      this.logger.error("获取接入点状态失败");
       return c.fail(
         "ENDPOINT_STATUS_READ_ERROR",
         error instanceof Error ? error.message : "获取接入点状态失败",
@@ -161,7 +160,7 @@ export class EndpointHandler {
     }
 
     const endpoint = parseResult.endpoint;
-    this.logger.info(`处理接入点连接请求: ${endpoint}`);
+    this.logger.info(`处理接入点连接请求: ${sliceEndpoint(endpoint)}`);
     try {
       // 获取端点实例
       const endpointInstance = this.endpointManager.getEndpoint(endpoint);
@@ -194,6 +193,15 @@ export class EndpointHandler {
         );
       }
 
+      if (!endpointStatus.connected) {
+        return c.fail(
+          "ENDPOINT_CONNECT_ERROR",
+          "接入点连接未建立",
+          undefined,
+          500
+        );
+      }
+
       // 发送连接成功事件
       this.eventBus.emitEvent("endpoint:status:changed", {
         endpoint,
@@ -205,10 +213,10 @@ export class EndpointHandler {
         source: "http-api",
       });
 
-      this.logger.info(`接入点连接成功: ${endpoint}`);
+      this.logger.info(`接入点连接成功: ${sliceEndpoint(endpoint)}`);
       return c.success(endpointStatus);
     } catch (error) {
-      this.logger.error("接入点连接失败:", error);
+      this.logger.error("接入点连接失败");
       return c.fail(
         "ENDPOINT_CONNECT_ERROR",
         error instanceof Error ? error.message : "接入点连接失败",
@@ -232,7 +240,7 @@ export class EndpointHandler {
     }
 
     const endpoint = parseResult.endpoint;
-    this.logger.info(`处理接入点断开请求: ${endpoint}`);
+    this.logger.info(`处理接入点断开请求: ${sliceEndpoint(endpoint)}`);
     try {
       // 获取端点实例
       const endpointInstance = this.endpointManager.getEndpoint(endpoint);
@@ -262,15 +270,15 @@ export class EndpointHandler {
         source: "http-api",
       });
 
-      this.logger.info(`接入点断开成功: ${endpoint}`);
+      this.logger.info(`接入点断开成功: ${sliceEndpoint(endpoint)}`);
       const fallbackStatus: ConnectionStatus = {
         endpoint,
         connected: false,
-        initialized: true,
+        initialized: false,
       };
       return c.success(endpointStatus || fallbackStatus);
     } catch (error) {
-      this.logger.error("接入点断开失败:", error);
+      this.logger.error("接入点断开失败");
       return c.fail(
         "ENDPOINT_DISCONNECT_ERROR",
         error instanceof Error ? error.message : "接入点断开失败",
@@ -295,7 +303,7 @@ export class EndpointHandler {
     }
 
     const endpoint = parseResult.endpoint;
-    this.logger.info(`处理接入点添加请求: ${endpoint}`);
+    this.logger.info(`处理接入点添加请求: ${sliceEndpoint(endpoint)}`);
 
     try {
       // 1. 验证端点 URL 格式
@@ -317,7 +325,7 @@ export class EndpointHandler {
 
       // 3. 添加端点到管理器（使用 URL 字符串）
       this.endpointManager.addEndpoint(endpoint);
-      this.logger.debug(`端点已添加到管理器: ${endpoint}`);
+      this.logger.debug(`端点已添加到管理器: ${sliceEndpoint(endpoint)}`);
 
       // 4. 获取新添加的端点实例
       const newEndpoint = this.endpointManager.getEndpoint(endpoint);
@@ -333,11 +341,11 @@ export class EndpointHandler {
       // 5. 连接新端点
       try {
         await this.endpointManager.connect(endpoint);
-        this.logger.debug(`端点已连接: ${endpoint}`);
-      } catch (connectError) {
+        if (newEndpoint.isConnected())
+          this.logger.debug(`端点已连接: ${sliceEndpoint(endpoint)}`);
+      } catch {
         this.logger.warn(
-          `端点连接失败，但已添加到管理器: ${endpoint}`,
-          connectError
+          `端点连接失败，但已添加到管理器: ${sliceEndpoint(endpoint)}`
         );
         // 连接失败不中断流程，端点已添加但未连接
       }
@@ -345,18 +353,17 @@ export class EndpointHandler {
       // 6. 更新配置文件
       try {
         this.configManager.addMcpEndpoint(endpoint);
-        this.logger.debug(`端点已添加到配置文件: ${endpoint}`);
+        this.logger.debug(`端点已添加到配置文件: ${sliceEndpoint(endpoint)}`);
       } catch (configError) {
-        this.logger.error(`添加端点到配置文件失败: ${endpoint}`, configError);
+        this.logger.error(`添加端点到配置文件失败: ${sliceEndpoint(endpoint)}`);
         // 配置更新失败，需要回滚：优先尝试断开连接，其次从管理器移除端点
         try {
           await newEndpoint.disconnect();
-          this.logger.debug(`回滚时已断开端点连接: ${endpoint}`);
-        } catch (disconnectError) {
+          this.logger.debug(`回滚时已断开端点连接: ${sliceEndpoint(endpoint)}`);
+        } catch {
           // 断开失败只记录警告，不影响后续回滚流程
           this.logger.warn(
-            `回滚时断开端点连接失败，将继续从管理器移除端点: ${endpoint}`,
-            disconnectError
+            `回滚时断开端点连接失败，将继续从管理器移除端点: ${sliceEndpoint(endpoint)}`
           );
         }
         // 从管理器移除端点
@@ -381,19 +388,19 @@ export class EndpointHandler {
         source: "http-api",
       });
 
-      this.logger.info(`接入点添加成功: ${endpoint}`);
+      this.logger.info(`接入点添加成功: ${sliceEndpoint(endpoint)}`);
 
       const defaultEndpointStatus = {
         endpoint,
         connected: false,
-        initialized: true,
+        initialized: false,
       };
       return c.success(
         endpointStatus || defaultEndpointStatus,
         "接入点添加成功"
       );
     } catch (error) {
-      this.logger.error("添加接入点失败:", error);
+      this.logger.error("添加接入点失败");
       return c.fail(
         "ENDPOINT_ADD_ERROR",
         error instanceof Error ? error.message : "添加接入点失败",
@@ -418,7 +425,7 @@ export class EndpointHandler {
     }
 
     const endpoint = parseResult.endpoint;
-    this.logger.info(`处理接入点移除请求: ${endpoint}`);
+    this.logger.info(`处理接入点移除请求: ${sliceEndpoint(endpoint)}`);
 
     try {
       // 检查端点是否存在
@@ -433,9 +440,9 @@ export class EndpointHandler {
       // 先从配置文件移除端点，确保配置与运行时状态保持一致
       try {
         this.configManager.removeMcpEndpoint(endpoint);
-        this.logger.debug(`端点已从配置文件中移除: ${endpoint}`);
+        this.logger.debug(`端点已从配置文件中移除: ${sliceEndpoint(endpoint)}`);
       } catch (error) {
-        this.logger.error(`从配置文件移除端点失败: ${endpoint}`, error);
+        this.logger.error(`从配置文件移除端点失败: ${sliceEndpoint(endpoint)}`);
         // 配置更新失败是致命错误，中断移除操作
         throw error;
       }
@@ -444,7 +451,7 @@ export class EndpointHandler {
       // EndpointManager.removeEndpoint 内部会再次调用 disconnect（幂等操作）
       // 并清理状态和发射 endpointRemoved 事件
       await this.endpointManager.removeEndpoint(endpointInstance);
-      this.logger.debug(`端点已从管理器中移除: ${endpoint}`);
+      this.logger.debug(`端点已从管理器中移除: ${sliceEndpoint(endpoint)}`);
 
       // 发送事件通知
       this.eventBus.emitEvent("endpoint:status:changed", {
@@ -457,7 +464,7 @@ export class EndpointHandler {
         source: "http-api",
       });
 
-      this.logger.info(`接入点移除成功: ${endpoint}`);
+      this.logger.info(`接入点移除成功: ${sliceEndpoint(endpoint)}`);
 
       return c.success(
         {
@@ -468,7 +475,7 @@ export class EndpointHandler {
         "接入点移除成功"
       );
     } catch (error) {
-      this.logger.error("移除接入点失败:", error);
+      this.logger.error("移除接入点失败");
 
       return c.fail(
         "ENDPOINT_REMOVE_ERROR",

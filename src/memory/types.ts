@@ -3,6 +3,19 @@ import { z } from "zod";
 // 只有明确由本模块编写的业务错误才能显示给工具调用者，底层异常可能含原文或路径。
 export class MemoryError extends Error {
   override name = "MemoryError";
+
+  constructor(
+    message: string,
+    readonly code:
+      | "INVALID_ARGUMENTS"
+      | "REQUEST_ID_CONFLICT"
+      | "CURSOR_EXPIRED"
+      | "INVALID_OFFSET"
+      | "SOURCE_CHANGED"
+      | "MEMORY_ERROR" = "MEMORY_ERROR"
+  ) {
+    super(message);
+  }
 }
 
 // 官方档案和模型自报采用独立命名空间。
@@ -134,6 +147,8 @@ export interface MemoryRecord {
   conditions: string;
   status: MemoryStatus;
   observedAt: string | null;
+  /** 本机管理员核对时间，不能用来推断原话时间。 */
+  confirmedAt?: string;
   validFrom: string | null;
   validUntil: string | null;
   sources: SourceReference[];
